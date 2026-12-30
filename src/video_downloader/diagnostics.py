@@ -39,14 +39,14 @@ def run() -> int:
             root = Path(directory)
             stage = 'media_generation'
             subprocess.run([
-                'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=10',
+                find_tool('ffmpeg'), '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=160x90:r=10',
                 '-t', '1', '-c:v', 'mpeg4', str(root / 'sample.mp4'),
             ], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=30, **hidden_process_options())
             (root / 'key.bin').write_bytes(os.urandom(16))
             (root / 'key-info').write_text('key.bin\n' + str(root / 'key.bin') + '\n')
             subprocess.run([
-                'ffmpeg', '-v', 'error', '-i', str(root / 'sample.mp4'), '-c:v', 'mpeg2video',
+                find_tool('ffmpeg'), '-v', 'error', '-i', str(root / 'sample.mp4'), '-c:v', 'mpeg2video',
                 '-f', 'hls', '-hls_time', '1', '-hls_key_info_file', str(root / 'key-info'),
                 '-hls_list_size', '0', str(root / 'playlist.m3u8'),
             ], check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -115,7 +115,7 @@ def run() -> int:
                     YtDlpGateway._load_session_cookies(client, tuple(page.get('cookies') or []))
                     info = client.extract_info(f'http://127.0.0.1:{server.server_port}/playlist.m3u8', download=True)
                 hls = root / 'hls.mp4'
-                probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height',
+                probe = subprocess.run([find_tool('ffprobe'), '-v', 'error', '-show_entries', 'stream=width,height',
                                         '-of', 'json', str(hls)], capture_output=True, check=True, timeout=15,
                                        **hidden_process_options())
                 if not any(item.get('width') == 160 for item in json.loads(probe.stdout)['streams']):

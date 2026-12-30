@@ -12,7 +12,18 @@ from pathlib import Path
 def find_tool(name: str) -> str | None:
     bundle = os.environ.get("VIDEODOWNLOADER_BUNDLE_ROOT")
     if not bundle:
-        return shutil.which(name)
+        found = shutil.which(name)
+        if found is None:
+            # A source checkout can hold the runtime staged for release builds.
+            staged = Path(__file__).resolve().parents[3] / "build/runtime"
+            found = shutil.which(name, path=os.pathsep.join((str(staged / "bin"), str(staged / name))))
+        if found is None and name == "firefox" and sys.platform == "win32":
+            # Mozilla's Windows installer does not add Firefox to PATH.
+            for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+                installed = Path(os.environ.get(variable) or "") / "Mozilla Firefox/firefox.exe"
+                if os.environ.get(variable) and installed.is_file():
+                    return str(installed)
+        return found
     filename = name + (".exe" if sys.platform == "win32" else "")
     directory = "tools/firefox" if name == "firefox" and sys.platform == "win32" else "tools/bin"
     executable = Path(bundle) / directory / filename
