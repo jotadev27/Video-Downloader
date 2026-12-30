@@ -99,3 +99,6 @@ settings.ini
 /SHA256SUMS
 /.build-refresh/
 /.dist-refresh/
+
+# Rust build output
+/rust/target/
