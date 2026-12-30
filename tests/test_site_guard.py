@@ -69,6 +69,7 @@ def test_failed_background_update_uses_cached_list_with_visible_status(guard):
     os.utime(guard._bundled, (old, old))
     with patch.object(guard, "_fetch", side_effect=OSError("offline")) as fetch:
         guard.prepare()
+        guard.wait_for_update(5)
         guard.prepare()
     assert fetch.call_count == 1
     assert "update unavailable" in guard.status

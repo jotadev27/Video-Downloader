@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import time
 from ipaddress import ip_address
 from urllib.parse import urlparse
 
@@ -8,12 +9,16 @@ from video_downloader.domain.errors import AppError, ErrorCode
 from video_downloader.domain.models import validate_public_url
 from video_downloader.infrastructure.site_guard import SiteGuard
 
+# A page or a segmented video asks for the same few hosts hundreds of times.
+ADDRESS_CACHE_SECONDS = 60
+
 
 class PublicNetworkGuard:
     """Reject hosts that resolve to loopback, private, link-local, or reserved IPs."""
 
     def __init__(self, site_guard: SiteGuard | None = None) -> None:
         self._site_guard = site_guard or SiteGuard()
+        self._public_until: dict[tuple[str, int], float] = {}
 
     @property
     def protection_status(self) -> str:
@@ -39,6 +44,8 @@ class PublicNetworkGuard:
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
         except ValueError as exc:
             raise AppError(ErrorCode.INVALID_LINK, "The URL contains an invalid port.") from exc
+        if self._public_until.get((hostname, port), 0) > time.monotonic():
+            return
         try:
             records = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
         except OSError as exc:
@@ -54,3 +61,7 @@ class PublicNetworkGuard:
                 ErrorCode.INVALID_LINK,
                 "Links that resolve to private or local networks are not accepted.",
             )
+        # Remember accepted hosts only, so a rejection is always checked again.
+        if len(self._public_until) >= 1024:
+            self._public_until.clear()
+        self._public_until[hostname, port] = time.monotonic() + ADDRESS_CACHE_SECONDS

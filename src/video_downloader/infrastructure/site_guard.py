@@ -32,6 +32,7 @@ class SiteGuard:
         self._checked_at = 0.0
         self._attempted_at = 0.0
         self._lock = threading.RLock()
+        self._updater: threading.Thread | None = None
         self._status = "Site protection: known-threat check runs when you inspect a link"
 
     @property
@@ -103,6 +104,11 @@ class SiteGuard:
             finally:
                 response.close()
 
+    def preload(self) -> None:
+        """Parse the local list ahead of the first inspection. Uses no network."""
+        with self._lock:
+            self._load()
+
     def prepare(self, proxy_url: str | None = None, force: bool = False) -> None:
         with self._lock:
             self._load()
@@ -113,32 +119,47 @@ class SiteGuard:
             if not force and self._domains and now - self._attempted_at < 600:
                 return
             self._attempted_at = now
+            if not force and self._domains:
+                # The local list already protects this inspection. A slow or
+                # blocked list server must not hold up the user's link.
+                self._status = "Site protection: cached list · updating"
+                self._updater = threading.Thread(target=self._update, args=(proxy_url, False), daemon=True)
+                self._updater.start()
+                return
+        self._update(proxy_url, force)
+
+    def wait_for_update(self, timeout: float | None = None) -> None:
+        if self._updater is not None:
+            self._updater.join(timeout)
+
+    def _update(self, proxy_url: str | None, force: bool) -> None:
+        try:
+            payload = self._fetch(proxy_url)
+            domains = self._parse(payload)
+            self._cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temporary = None
             try:
-                payload = self._fetch(proxy_url)
-                domains = self._parse(payload)
-                self._cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                temporary = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=self._cache.parent, delete=False) as file:
-                        temporary = Path(file.name)
-                        file.write(payload)
-                    os.replace(temporary, self._cache)
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
+                with tempfile.NamedTemporaryFile(dir=self._cache.parent, delete=False) as file:
+                    temporary = Path(file.name)
+                    file.write(payload)
+                os.replace(temporary, self._cache)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+            with self._lock:
                 self._domains = domains
-                self._checked_at = now
+                self._checked_at = time.time()
                 self._status = "Site protection: known-threat list updated"
-            except Exception as exc:
-                if not self._domains:
-                    self._status = "Site protection unavailable: no threat list"
-                    raise AppError(ErrorCode.PROTECTION_UNAVAILABLE,
-                                   "The site threat list is unavailable. Restore the application "
-                                   "or update site protection before downloading.") from exc
-                self._status = "Site protection: cached list · update unavailable"
-                if force:
-                    raise AppError(ErrorCode.PROTECTION_UNAVAILABLE,
-                                   "The threat-list update failed. The previous list is still in use.") from exc
+        except Exception as exc:
+            if not self._domains:
+                self._status = "Site protection unavailable: no threat list"
+                raise AppError(ErrorCode.PROTECTION_UNAVAILABLE,
+                               "The site threat list is unavailable. Restore the application "
+                               "or update site protection before downloading.") from exc
+            self._status = "Site protection: cached list · update unavailable"
+            if force:
+                raise AppError(ErrorCode.PROTECTION_UNAVAILABLE,
+                               "The threat-list update failed. The previous list is still in use.") from exc
 
     def ensure_allowed(self, url: str) -> None:
         with self._lock:

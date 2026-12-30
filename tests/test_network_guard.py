@@ -37,6 +37,17 @@ class NetworkGuardTests(unittest.TestCase):
                 self.guard.ensure_public("https://missing.example/video")
         self.assertEqual(raised.exception.code, ErrorCode.NETWORK)
 
+    def test_accepted_host_is_remembered_but_rejections_are_not(self) -> None:
+        with patch("socket.getaddrinfo", return_value=[self._record("93.184.216.34")]) as dns:
+            for number in range(50):
+                self.guard.ensure_public(f"https://cdn.example/segment-{number}.ts")
+        self.assertEqual(dns.call_count, 1)
+        with patch("socket.getaddrinfo", return_value=[self._record("10.0.0.1")]) as dns:
+            for _ in range(2):
+                with self.assertRaises(AppError):
+                    self.guard.ensure_public("https://private.example/video")
+        self.assertEqual(dns.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
