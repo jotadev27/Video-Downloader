@@ -34,7 +34,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-video_downloader = ["assets/*.png", "assets/*.svg", "assets/actions/*.svg", "assets/*.xpi", "assets/*.txt"]
+video_downloader = ["assets/*.png", "assets/*.ico", "assets/*.svg", "assets/actions/*.svg", "assets/*.xpi", "assets/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

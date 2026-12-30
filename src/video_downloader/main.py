@@ -18,6 +18,7 @@ from video_downloader.infrastructure.video_validator import VideoValidator
 from video_downloader.infrastructure.yt_dlp_gateway import YtDlpGateway
 from video_downloader.presentation.application_identity import (
     configure_application_icon,
+    configure_taskbar_entry,
     configure_windows_identity,
 )
 from video_downloader.presentation.main_window import MainWindow
@@ -60,7 +61,7 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
     application = QApplication(argv if argv is not None else sys.argv)
     configure_application_icon(application, asset_path("desktop-icon.svg").parent)
     application.setStyle("Fusion")
-    application.setFont(QFont("Noto Sans", 10))
+    application.setFont(QFont("Segoe UI" if sys.platform == "win32" else "Noto Sans", 10))
     application.setStyleSheet(APP_STYLE)
 
     site_guard = SiteGuard()
@@ -72,6 +73,7 @@ def create_application(argv: list[str] | None = None) -> tuple[QApplication, Mai
         settings,
         asset_path("desktop-icon.svg"),
         protection_status=lambda: site_guard.status,
+        preload=lambda: (site_guard.preload(), gateway.warm_up()),
     )
     return application, window
 
@@ -99,7 +101,10 @@ def main() -> int:
         print("Site threat list updated.")
         return 0
     application, window = create_application()
+    # Set before the window appears, because the taskbar reads it only then.
+    configure_taskbar_entry(int(window.winId()), asset_path("VideoDownloader.ico").parent)
     window.show()
+    window.warm_up()
     return application.exec()
 
 
