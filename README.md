@@ -1,52 +1,101 @@
 <p align="center"><img src="src/video_downloader/assets/desktop-icon.svg" width="120" height="120" alt="VideoDownloader logo"></p>
 
-# VideoDownloader
+<h1 align="center">VideoDownloader</h1>
 
-![Version](https://img.shields.io/badge/version-1.0.0-2f79db?style=flat-square)
-![Language](https://img.shields.io/github/languages/top/jotadev27/Video-Downloader?style=flat-square)
-![Platforms](https://img.shields.io/badge/platforms-Windows_x64_%7C_Linux_x64-555?style=flat-square)
-![License](https://img.shields.io/badge/source_license-MIT-80b918?style=flat-square)
+<p align="center">
+  <img src="https://img.shields.io/github/v/release/jotadev27/Video-Downloader?label=version&color=2f79db&style=flat-square" alt="Latest version">
+  <img src="https://img.shields.io/badge/source-Rust-b7410e?style=flat-square" alt="Source: Rust">
+  <img src="https://img.shields.io/badge/license-MIT-80b918?style=flat-square" alt="License: MIT">
+</p>
 
-A desktop app to inspect video links, choose an available resolution, and save verified video files. It includes uBlock Origin Lite for temporary browser inspection and local checks against known malicious domains.
+Paste a video link, choose a resolution and save the file. Works on Windows and Linux (64-bit).
 
-## Install
+**Now written in Rust:** the application moved from Python to Rust. It looks the same, opens faster, uses less memory and downloads over 16 connections at once.
 
-Get v1.0 from [GitHub Releases](https://github.com/jotadev27/Video-Downloader/releases).
+## Download
 
-**Windows x64:** run `VideoDownloader-1.0.0-windows-x64-setup.exe` and follow **Next → Next → Install**. Enable the desktop shortcut if wanted. For portable use, extract `VideoDownloader-1.0.0-windows-x64-portable.zip` completely and open `VideoDownloader/VideoDownloader.exe`. Keep the `tools` folder beside the application folder.
+Get the files from [GitHub Releases](https://github.com/jotadev27/Video-Downloader/releases).
 
-**Linux x64:** Ubuntu 24.04+, Manjaro/Arch, Fedora, and compatible derivatives. Python 3.11+, glibc 2.34+, a graphical desktop, and an internet connection are required. The installer selects the distribution's package manager, asks before installing system dependencies, and installs the app for the current user.
+| Your system | File |
+| --- | --- |
+| Windows, installer | the one ending in `windows-x64-setup.exe` |
+| Windows, no installation | the one ending in `windows-x64-portable.zip` |
+| Linux | the one ending in `linux-x64-installer.tar.gz` |
+
+## Install on Linux
+
+Download the Linux file, open a terminal and paste:
 
 ```sh
-tar -xzf VideoDownloader-1.0.0-linux-x64-installer.tar.gz
-cd VideoDownloader-1.0.0-linux-x64
-chmod +x install.sh
+cd ~/Downloads
+tar -xzf VideoDownloader-*-linux-x64-installer.tar.gz
+cd VideoDownloader-*-linux-x64
 ./install.sh
 ```
 
-Then open **VideoDownloader** from the applications menu, or run:
+Type `y` when it asks to install the system libraries. Then open **VideoDownloader** from your applications menu.
+
+It needs a graphical desktop and glibc 2.34 or later: Ubuntu 22.04+, Debian 12+, Linux Mint 21+, Fedora, Arch, Manjaro, openSUSE and similar. Alpine (musl) is not supported. The installer knows `apt`, `dnf`, `pacman` and `zypper`.
+
+If something does not start, this command tells you what is missing:
 
 ```sh
-"${XDG_DATA_HOME:-$HOME/.local/share}/VideoDownloader/application/launch.sh"
+~/.local/share/VideoDownloader/application/VideoDownloader --diagnose
 ```
 
-Verify downloaded release files with `sha256sum -c SHA256SUMS.txt` on Linux. On Windows, compare `Get-FileHash .\VideoDownloader-1.0.0-windows-x64-setup.exe -Algorithm SHA256` with the supplied checksum file.
+To remove it:
+
+```sh
+rm -rf ~/.local/share/VideoDownloader ~/.local/share/applications/videodownloader.desktop
+```
+
+## Install on Windows
+
+- **Installer:** run the setup file and click **Next** until **Install**.
+- **Portable:** extract the whole ZIP and open `VideoDownloader\VideoDownloader.exe`.
+
+The files are not code signed, so Windows may show a warning: choose **More info**, then **Run anyway**.
 
 ## Use
 
-Paste a public video link and click **Inspect link**. Select a resolution and download. If inspection fails, click **Inspect link** again. Cancelling asks for confirmation; **No** keeps the download running and **Yes** returns home after cleanup.
+1. Paste a public video link.
+2. Click **Inspect link** and pick a resolution.
+3. Click download.
 
-No browsing history or source links are written to logs. Portable settings and temporary data stay inside the extracted package. These protections reduce risk; they cannot guarantee that every website or media file is safe. See [SECURITY.md](SECURITY.md) and [third-party notices](THIRD_PARTY.md).
+Videos that need a login or use DRM cannot be downloaded.
 
-## Development
+## Privacy
+
+No telemetry, no accounts and no download history. The application connects to the links you paste and, from time to time, downloads an updated list of malicious sites from GitHub. These checks lower the risk but cannot guarantee that every site or file is safe. See [SECURITY.md](SECURITY.md).
+
+## Check a download
+
+Put `SHA256SUMS.txt` next to the file and run:
 
 ```sh
-python -m venv .venv
-# Linux: source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
-python -m video_downloader.main
-python -m pytest
+sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
-The code separates domain rules, application workflows, infrastructure adapters, and the Qt interface. Release outputs, downloaded media, profiles, settings, credentials, and build environments are excluded from Git. See [packaging/README.md](packaging/README.md) for release builds.
+On Windows, compare the result of this command with the same file:
+
+```powershell
+Get-FileHash .\VideoDownloader-*-windows-x64-setup.exe
+```
+
+## Build from source
+
+You need [Rust](https://rustup.rs) 1.95 or later.
+
+```sh
+git clone https://github.com/jotadev27/Video-Downloader.git
+cd Video-Downloader/rust
+cargo run --release
+```
+
+More details are in [rust/README.md](rust/README.md). The earlier Python version is still in `src/`, and the release scripts are in [packaging/v2](packaging/v2/README.md).
+
+## License
+
+MIT. Bundled programs keep their own licenses: see [THIRD_PARTY.md](THIRD_PARTY.md).
+
+<a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg" width="140" alt="Made with Slint"></a>
