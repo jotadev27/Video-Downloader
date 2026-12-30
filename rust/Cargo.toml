@@ -1,0 +1,63 @@
+[package]
+name = "video-downloader"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Private desktop video downloader"
+publish = false
+
+[lib]
+name = "video_downloader"
+path = "src/lib.rs"
+
+[[bin]]
+name = "VideoDownloader"
+path = "src/main.rs"
+
+[dependencies]
+aes = "0.8"
+arboard = { version = "3", default-features = false }
+cbc = { version = "0.1", features = ["alloc"] }
+dirs = "6"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+idna = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "socks", "stream", "gzip", "brotli", "cookies"] }
+rfd = "0.15"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+tokio-rustls = "0.26"
+rustls-platform-verifier = "0.6"
+tokio-socks = "0.5"
+tokio-util = "0.7"
+tungstenite = "0.30"
+unicode-general-category = "1"
+unicode-normalization = "0.1"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+proptest = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Dependencies such as image decoding and AES are unusably slow without this.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
