@@ -1,0 +1,143 @@
+// Pieces that show information and accept no input.
+
+import { Icons, Theme } from "theme.slint";
+
+export component Card inherits Rectangle {
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: Theme.card-radius;
+}
+
+// Explains a problem next to the control that solves it.
+export component Banner inherits Rectangle {
+    in property <string> title;
+    in property <string> message;
+    in property <bool> is-error;
+    property <color> foreground: is-error ? #7a2323 : #203c63;
+
+    accessible-role: text;
+    accessible-label: title + ". " + message;
+    background: is-error ? #fdf1f1 : #edf3fc;
+    border-width: 1px;
+    border-color: is-error ? #f0c4c4 : #c6d9f5;
+    border-radius: 10px;
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: start;
+            Image {
+                width: 20px;
+                height: 20px;
+                source: Icons.alert;
+                colorize: is-error ? #a32d2d : #245ba4;
+            }
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.title; color: root.foreground; font-size: 14px; font-weight: 700; wrap: word-wrap; }
+            Text { text: root.message; color: root.foreground; font-size: 14px; wrap: word-wrap; }
+        }
+    }
+}
+
+// A 16:9 cover with a play mark and an optional duration badge.
+export component Preview inherits Rectangle {
+    in property <image> cover;
+    in property <string> duration;
+    in property <length> mark: 44px;
+
+    background: #eaf1fa;
+    border-radius: 10px;
+    accessible-role: image;
+    accessible-label: "Video cover";
+    Image {
+        width: 100%;
+        height: 100%;
+        source: root.cover;
+        image-fit: fill;
+    }
+    Rectangle {
+        width: root.mark;
+        height: root.mark;
+        border-radius: self.width / 2;
+        background: #192b44af;
+        Image {
+            width: root.mark / 2;
+            height: root.mark / 2;
+            source: Icons.play;
+            colorize: #ffffff;
+        }
+    }
+    if root.duration != "": Rectangle {
+        x: root.width - self.width - 8px;
+        y: root.height - self.height - 8px;
+        width: badge.preferred-width + 14px;
+        height: badge.preferred-height + 4px;
+        border-radius: 6px;
+        background: #192b44d7;
+        badge := Text { text: root.duration; color: #ffffff; font-size: 12px; font-weight: 700; }
+    }
+}
+
+export component ProgressLine inherits Rectangle {
+    in property <float> fraction;
+    in property <bool> is-unknown;
+    in property <bool> is-complete;
+
+    accessible-role: progress-indicator;
+    accessible-label: "Progress";
+    accessible-value: root.is-unknown ? "" : round(root.fraction * 100) + "%";
+    height: 8px;
+    border-radius: self.height / 2;
+    background: Theme.border;
+    clip: true;
+    if !root.is-unknown: Rectangle {
+        x: 0;
+        width: root.width * clamp(root.fraction, 0, 1);
+        border-radius: root.border-radius;
+        background: root.is-complete ? Theme.success : Theme.accent;
+        animate width { duration: 200ms; easing: ease-out; }
+    }
+    if root.is-unknown: Rectangle {
+        property <float> phase: mod(animation-tick() / 1ms, 1600) / 1600;
+        width: root.width * 0.28;
+        x: (root.width + self.width) * self.phase - self.width;
+        border-radius: root.border-radius;
+        background: Theme.accent;
+    }
+}
+
+export component Stat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value: "—";
+    horizontal-stretch: 1;
+    accessible-role: text;
+    accessible-label: root.label + ": " + root.value;
+    Text { text: root.value; horizontal-alignment: center; font-size: 16px; font-weight: 700; color: Theme.heading; }
+    Text { text: root.label; horizontal-alignment: center; font-size: 12px; color: Theme.muted; }
+}
+
+export component Hint inherits Text {
+    color: Theme.muted;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+// One centered, readable column. Short windows scroll instead of clipping.
+export component Column inherits Flickable {
+    property <length> margin: max(24px, (self.width - 760px) / 2);
+    content-width: self.width;
+    content-height: max(self.height, body.preferred-height);
+    interactive: false;
+    body := HorizontalLayout {
+        padding-left: root.margin;
+        padding-right: root.margin;
+        padding-top: 16px;
+        padding-bottom: 12px;
+        @children
+    }
+}

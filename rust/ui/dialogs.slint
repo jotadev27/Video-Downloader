@@ -1,0 +1,91 @@
+import { Icons, Theme } from "theme.slint";
+import { ActionButton, ButtonKind, Field } from "widgets.slint";
+import { Card, Hint } from "display.slint";
+
+// Dims the window and keeps clicks away from it while a question is open.
+component Overlay inherits Rectangle {
+    in property <string> title;
+    in property <length> dialog-width: 420px;
+    callback dismissed();
+
+    background: #1c2b4466;
+    TouchArea { }
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismissed();
+                return accept;
+            }
+            reject
+        }
+        Card {
+            width: min(root.dialog-width, root.width - 48px);
+            height: content.preferred-height;
+            drop-shadow-blur: 32px;
+            drop-shadow-color: #1c2b4440;
+            drop-shadow-offset-y: 8px;
+            content := VerticalLayout {
+                padding: 28px;
+                padding-top: 24px;
+                padding-bottom: 24px;
+                spacing: 16px;
+                Text { text: root.title; font-size: 18px; font-weight: 700; color: Theme.heading; wrap: word-wrap; }
+                @children
+            }
+        }
+    }
+}
+
+export component ConfirmDialog inherits Overlay {
+    in property <string> message;
+    in property <string> yes;
+    in property <string> no;
+    callback confirmed();
+
+    init => { keep.focus(); }
+    Text { text: root.message; font-size: 14px; color: Theme.text; wrap: word-wrap; }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        ActionButton { text: root.yes; icon: Icons.cancel; clicked => { root.confirmed(); } }
+        keep := ActionButton {
+            text: root.no;
+            icon: Icons.download;
+            kind: ButtonKind.primary;
+            clicked => { root.dismissed(); }
+        }
+    }
+}
+
+export component SettingsDialog inherits Overlay {
+    in property <string> folder;
+    in property <string> error;
+    in-out property <string> proxy <=> proxy-field.text;
+    callback browse();
+    callback save();
+
+    title: "Download settings";
+    dialog-width: 560px;
+    init => { proxy-field.focus(); }
+    HorizontalLayout {
+        spacing: 12px;
+        Text { text: "Save to"; width: 56px; font-size: 14px; color: Theme.text; vertical-alignment: center; }
+        Field { label: "Download folder"; text: root.folder; read-only: true; }
+        ActionButton { text: "Browse"; icon: Icons.folder; clicked => { root.browse(); } }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Text { text: "Proxy"; width: 56px; font-size: 14px; color: Theme.text; vertical-alignment: center; }
+        proxy-field := Field { label: "Proxy"; placeholder: "Optional — socks5://127.0.0.1:1080"; secret: true; }
+    }
+    if root.error != "": Text { text: root.error; font-size: 13px; color: #a32d2d; wrap: word-wrap; }
+    Hint {
+        text: "The proxy is kept in memory for this session only. Leave it blank to use the normal system connection.";
+    }
+    HorizontalLayout {
+        alignment: end;
+        spacing: 8px;
+        ActionButton { text: "Cancel"; icon: Icons.cancel; clicked => { root.dismissed(); } }
+        ActionButton { text: "Save"; icon: Icons.save; kind: ButtonKind.primary; clicked => { root.save(); } }
+    }
+}

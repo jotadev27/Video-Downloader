@@ -1,0 +1,347 @@
+import { Icons, Theme } from "theme.slint";
+import { ActionButton, ButtonKind, LineInput, SelectBox } from "widgets.slint";
+import { Banner, Card, Column, Hint, Preview, ProgressLine, Stat } from "display.slint";
+
+export struct Video {
+    title: string,
+    // Length, site and author.
+    details: string,
+    duration: string,
+}
+
+export enum Outcome { running, cancelling, completed, failed }
+
+export struct DownloadView {
+    heading: string,
+    percent: string,
+    fraction: float,
+    is-unknown: bool,
+    // Live figures replace the explanation while bytes arrive.
+    shows-figures: bool,
+    speed: string,
+    downloaded: string,
+    remaining: string,
+    details: string,
+    status: string,
+}
+
+component VideoCard inherits Card {
+    in property <Video> video;
+    in property <image> cover;
+    in property <[string]> qualities;
+    in-out property <int> quality;
+    in property <string> folder;
+    in property <bool> enabled;
+    callback change-folder();
+    callback download();
+    forward-focus: button;
+
+    VerticalLayout {
+        padding: 20px;
+        padding-bottom: 16px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 20px;
+            Preview { width: 256px; height: 144px; cover: root.cover; duration: root.video.duration; }
+            VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: root.video.title;
+                    max-height: 50px;
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Theme.heading;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                Hint { text: root.video.details; wrap: no-wrap; overflow: elide; }
+                Rectangle { vertical-stretch: 1; }
+                Text { text: "Resolution"; color: Theme.label; font-size: 13px; font-weight: 600; }
+                SelectBox {
+                    label: "Resolution";
+                    options: root.qualities;
+                    index <=> root.quality;
+                    enabled: root.enabled;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.separator; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "Save to"; color: Theme.text; font-size: 14px; vertical-alignment: center; }
+            Text {
+                text: root.folder;
+                horizontal-stretch: 1;
+                color: Theme.text;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            ActionButton {
+                text: "Change";
+                icon: Icons.folder;
+                kind: ButtonKind.text;
+                enabled: root.enabled;
+                clicked => { root.change-folder(); }
+            }
+            button := ActionButton {
+                min-width: 160px;
+                text: "Download";
+                icon: Icons.download;
+                kind: ButtonKind.primary;
+                enabled: root.enabled;
+                clicked => { root.download(); }
+            }
+        }
+    }
+}
+
+export component FormPage inherits Column {
+    in-out property <string> link <=> input.text;
+    in property <bool> is-inspecting;
+    in property <bool> has-video;
+    in property <string> hint;
+    in property <string> error-title;
+    in property <string> error-message;
+    in property <string> notice-title;
+    in property <string> notice-message;
+    in property <Video> video;
+    in property <image> cover;
+    in property <[string]> qualities;
+    in-out property <int> quality;
+    in property <string> folder;
+    callback edited();
+    callback submitted();
+    callback paste();
+    callback inspect();
+    callback open-settings();
+    callback download();
+
+    public function focus-link() { input.focus(); }
+    public function focus-download() { download-button.focus(); }
+    public function set-link(value: string) { input.set-text(value); }
+
+    VerticalLayout {
+        Rectangle { vertical-stretch: 2; }
+        HorizontalLayout {
+            Text {
+                text: "Download a video";
+                horizontal-stretch: 1;
+                font-size: 30px;
+                font-weight: 700;
+                color: Theme.heading;
+                accessible-role: text;
+            }
+            VerticalLayout {
+                alignment: center;
+                ActionButton {
+                    text: "Settings";
+                    icon: Icons.settings;
+                    kind: ButtonKind.quiet;
+                    enabled: !root.is-inspecting;
+                    clicked => { root.open-settings(); }
+                }
+            }
+        }
+        Rectangle { height: 4px; }
+        Text {
+            text: "Paste a link to see its length and available resolutions.";
+            font-size: 15px;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        Rectangle { height: 24px; }
+        Rectangle {
+            height: 58px;
+            background: Theme.surface;
+            border-radius: Theme.card-radius;
+            border-width: input.has-focus ? 2px : 1px;
+            border-color: input.has-focus ? Theme.accent : Theme.field-border;
+            HorizontalLayout {
+                padding: 8px;
+                padding-top: 9px;
+                padding-bottom: 9px;
+                padding-left: 20px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    input := LineInput {
+                        label: "Video link";
+                        placeholder: "https://";
+                        font-size: 15px;
+                        enabled: !root.is-inspecting;
+                        edited => { root.edited(); }
+                        accepted => { root.submitted(); }
+                    }
+                }
+                ActionButton {
+                    text: "Paste";
+                    icon: Icons.paste;
+                    kind: ButtonKind.text;
+                    enabled: !root.is-inspecting;
+                    clicked => { root.paste(); }
+                }
+                // Only one action leads: inspecting first, then downloading.
+                ActionButton {
+                    text: root.is-inspecting ? "Inspecting…" : "Inspect link";
+                    icon: Icons.inspect;
+                    kind: root.has-video ? ButtonKind.normal : ButtonKind.primary;
+                    enabled: !root.is-inspecting;
+                    clicked => { root.inspect(); }
+                }
+            }
+        }
+        Rectangle { height: 10px; }
+        // Its height is reserved so the page does not jump.
+        Rectangle {
+            height: 4px;
+            if root.is-inspecting: ProgressLine { height: 4px; width: 100%; is-unknown: true; }
+        }
+        Rectangle { height: 6px; }
+        if root.hint != "": Hint { text: root.hint; accessible-role: text; }
+        if root.error-title != "": VerticalLayout {
+            padding-top: 8px;
+            Banner { title: root.error-title; message: root.error-message; is-error: true; }
+        }
+        if root.notice-title != "": VerticalLayout {
+            padding-top: 8px;
+            Banner { title: root.notice-title; message: root.notice-message; }
+        }
+        VerticalLayout {
+            padding-top: 8px;
+            visible: root.has-video;
+            height: root.has-video ? self.preferred-height : 0px;
+            download-button := VideoCard {
+                video: root.video;
+                cover: root.cover;
+                qualities: root.qualities;
+                quality <=> root.quality;
+                folder: root.folder;
+                enabled: root.has-video && !root.is-inspecting;
+                change-folder => { root.open-settings(); }
+                download => { root.download(); }
+            }
+        }
+        Rectangle { vertical-stretch: 3; }
+    }
+}
+
+export component ProgressPage inherits Column {
+    in property <string> title;
+    in property <image> cover;
+    in property <DownloadView> view;
+    in property <Outcome> outcome;
+    in property <string> notice-title;
+    in property <string> notice-message;
+    in property <bool> can-retry;
+    callback cancel();
+    callback retry();
+    callback new-link();
+    callback open-folder();
+
+    public function focus-result() { open-button.focus(); }
+
+    VerticalLayout {
+        alignment: center;
+        Card {
+            VerticalLayout {
+                padding: 32px;
+                padding-top: 24px;
+                padding-bottom: 20px;
+                HorizontalLayout {
+                    alignment: center;
+                    Preview { width: 400px; height: 225px; mark: 64px; cover: root.cover; }
+                }
+                Rectangle { height: 16px; }
+                Text {
+                    text: root.title;
+                    max-height: 50px;
+                    horizontal-alignment: center;
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Theme.heading;
+                    wrap: word-wrap;
+                    overflow: elide;
+                }
+                Rectangle { height: 12px; }
+                HorizontalLayout {
+                    Text {
+                        text: root.view.heading;
+                        height: 40px;
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.label;
+                        vertical-alignment: bottom;
+                    }
+                    Text {
+                        text: root.view.percent;
+                        horizontal-stretch: 1;
+                        horizontal-alignment: right;
+                        vertical-alignment: bottom;
+                        font-size: 30px;
+                        font-weight: 700;
+                        color: Theme.heading;
+                    }
+                }
+                Rectangle { height: 8px; }
+                ProgressLine {
+                    fraction: root.view.fraction;
+                    is-unknown: root.view.is-unknown;
+                    is-complete: root.outcome == Outcome.completed;
+                }
+                Rectangle { height: 14px; }
+                // Both rows share one slot: live figures while downloading, text otherwise.
+                Rectangle {
+                    height: 40px;
+                    if root.view.shows-figures: HorizontalLayout {
+                        Stat { label: "Speed"; value: root.view.speed; }
+                        Stat { label: "Downloaded"; value: root.view.downloaded; }
+                        Stat { label: "Time left"; value: root.view.remaining; }
+                    }
+                    if !root.view.shows-figures: Hint {
+                        width: 100%;
+                        text: root.view.details;
+                        horizontal-alignment: center;
+                    }
+                }
+                if root.view.status != "": Hint { text: root.view.status; horizontal-alignment: center; }
+                if root.notice-title != "": VerticalLayout {
+                    padding-top: 12px;
+                    Banner { title: root.notice-title; message: root.notice-message; }
+                }
+                Rectangle { height: 12px; }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    if root.outcome == Outcome.running || root.outcome == Outcome.cancelling: ActionButton {
+                        text: "Cancel";
+                        icon: Icons.cancel;
+                        enabled: root.outcome == Outcome.running;
+                        clicked => { root.cancel(); }
+                    }
+                    if root.outcome == Outcome.completed || root.outcome == Outcome.failed: ActionButton {
+                        text: "Download another video";
+                        icon: Icons.back;
+                        clicked => { root.new-link(); }
+                    }
+                    if root.outcome == Outcome.failed && root.can-retry: ActionButton {
+                        text: "Retry download";
+                        icon: Icons.download;
+                        kind: ButtonKind.primary;
+                        clicked => { root.retry(); }
+                    }
+                    open-button := ActionButton {
+                        visible: root.outcome == Outcome.completed;
+                        width: self.visible ? self.min-width : 0px;
+                        text: "Open folder";
+                        icon: Icons.open-folder;
+                        kind: ButtonKind.primary;
+                        enabled: root.outcome == Outcome.completed;
+                        clicked => { root.open-folder(); }
+                    }
+                }
+            }
+        }
+    }
+}

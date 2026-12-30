@@ -1,0 +1,152 @@
+import { Icons, Theme } from "theme.slint";
+import { ConfirmDialog, SettingsDialog } from "dialogs.slint";
+import { DownloadView, FormPage, Outcome, ProgressPage, Video } from "pages.slint";
+
+export { DownloadView, Outcome, Video }
+
+export enum Dialog { none, settings, cancel-download, close-window }
+
+export component MainWindow inherits Window {
+    in property <bool> shows-progress;
+    in property <string> protection;
+    in-out property <Dialog> dialog;
+
+    // Form
+    in-out property <string> link <=> form.link;
+    in property <bool> is-inspecting;
+    in property <bool> has-video;
+    in property <string> hint;
+    in property <string> error-title;
+    in property <string> error-message;
+    in property <string> notice-title;
+    in property <string> notice-message;
+    in property <Video> video;
+    in property <image> small-cover;
+    in property <image> large-cover;
+    in property <[string]> qualities;
+    in-out property <int> quality;
+    in property <string> folder;
+
+    // Download
+    in property <string> download-title;
+    in property <DownloadView> view;
+    in property <Outcome> outcome;
+    in property <bool> can-retry;
+
+    // Settings
+    in property <string> new-folder;
+    in-out property <string> new-proxy;
+    in property <string> settings-error;
+
+    callback edited();
+    callback submitted();
+    callback paste();
+    callback inspect();
+    callback download();
+    callback cancel();
+    callback retry();
+    callback new-link();
+    callback open-folder();
+    callback open-settings();
+    callback browse();
+    callback save-settings();
+    callback confirmed();
+
+    public function focus-link() { form.focus-link(); }
+    public function focus-download() { form.focus-download(); }
+    public function focus-result() { progress.focus-result(); }
+    public function set-link(value: string) { form.set-link(value); }
+
+    title: "VideoDownloader";
+    icon: @image-url("../../src/video_downloader/assets/desktop-icon-256.png");
+    min-width: 780px;
+    min-height: 640px;
+    preferred-width: 1080px;
+    preferred-height: 740px;
+    background: Theme.window;
+    default-font-size: 14px;
+
+    VerticalLayout {
+        Rectangle {
+            form := FormPage {
+                visible: !root.shows-progress;
+                width: 100%;
+                height: 100%;
+                is-inspecting: root.is-inspecting;
+                has-video: root.has-video;
+                hint: root.hint;
+                error-title: root.error-title;
+                error-message: root.error-message;
+                notice-title: root.notice-title;
+                notice-message: root.notice-message;
+                video: root.video;
+                cover: root.small-cover;
+                qualities: root.qualities;
+                quality <=> root.quality;
+                folder: root.folder;
+                edited => { root.edited(); }
+                submitted => { root.submitted(); }
+                paste => { root.paste(); }
+                inspect => { root.inspect(); }
+                open-settings => { root.open-settings(); }
+                download => { root.download(); }
+            }
+            progress := ProgressPage {
+                visible: root.shows-progress;
+                width: 100%;
+                height: 100%;
+                title: root.download-title;
+                cover: root.large-cover;
+                view: root.view;
+                outcome: root.outcome;
+                can-retry: root.can-retry;
+                notice-title: root.notice-title;
+                notice-message: root.notice-message;
+                cancel => { root.cancel(); }
+                retry => { root.retry(); }
+                new-link => { root.new-link(); }
+                open-folder => { root.open-folder(); }
+            }
+        }
+        HorizontalLayout {
+            padding: 24px;
+            padding-top: 8px;
+            padding-bottom: 12px;
+            spacing: 6px;
+            alignment: center;
+            Image { width: 16px; height: 16px; source: Icons.shield; colorize: #344154; }
+            Text { text: root.protection; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+        }
+    }
+
+    if root.dialog == Dialog.settings: SettingsDialog {
+        width: 100%;
+        height: 100%;
+        folder: root.new-folder;
+        proxy <=> root.new-proxy;
+        error: root.settings-error;
+        browse => { root.browse(); }
+        save => { root.save-settings(); }
+        dismissed => { root.dialog = Dialog.none; }
+    }
+    if root.dialog == Dialog.cancel-download: ConfirmDialog {
+        width: 100%;
+        height: 100%;
+        title: "Cancel download?";
+        message: "Do you want to cancel this download?";
+        yes: "Cancel download";
+        no: "Keep downloading";
+        confirmed => { root.confirmed(); }
+        dismissed => { root.dialog = Dialog.none; }
+    }
+    if root.dialog == Dialog.close-window: ConfirmDialog {
+        width: 100%;
+        height: 100%;
+        title: "Download in progress";
+        message: "Cancel the active download and close?";
+        yes: "Cancel and close";
+        no: "Keep downloading";
+        confirmed => { root.confirmed(); }
+        dismissed => { root.dialog = Dialog.none; }
+    }
+}

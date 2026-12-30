@@ -1,0 +1,289 @@
+import { Icons, Theme } from "theme.slint";
+
+export enum ButtonKind { normal, primary, text, quiet }
+
+struct Surface { normal: color, hover: color, pressed: color, disabled: color }
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <ButtonKind> kind: ButtonKind.normal;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    property <Surface> surface:
+        kind == ButtonKind.primary ? { normal: #2167bb, hover: #226dce, pressed: #174d91, disabled: #dce5f0 }
+        : kind == ButtonKind.text ? { normal: transparent, hover: #edf3fc, pressed: #dceaff, disabled: transparent }
+        : kind == ButtonKind.quiet ? { normal: transparent, hover: #eef0f3, pressed: #d7dee7, disabled: transparent }
+        : { normal: #eef0f3, hover: #e2e6eb, pressed: #d2dce9, disabled: #f0f2f5 };
+    property <color> foreground:
+        !root.enabled ? (kind == ButtonKind.primary ? #536170 : Theme.disabled-text)
+        : kind == ButtonKind.primary ? #ffffff
+        : kind == ButtonKind.text ? (area.pressed ? #123b73 : area.has-hover ? #174b91 : #245ba4)
+        : #3d4249;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: keys;
+    height: 40px;
+    min-width: content.min-width;
+    horizontal-stretch: 0;
+    border-radius: Theme.control-radius;
+    border-width: 2px;
+    border-color: !keys.has-focus ? transparent : kind == ButtonKind.primary ? #123b73 : #265da3;
+    background: !root.enabled ? surface.disabled : area.pressed ? surface.pressed : area.has-hover ? surface.hover : surface.normal;
+    animate background { duration: 120ms; }
+
+    content := HorizontalLayout {
+        padding-left: kind == ButtonKind.primary ? 22px : kind == ButtonKind.normal ? 16px : 12px;
+        padding-right: self.padding-left;
+        spacing: 8px;
+        alignment: center;
+        cross-axis-alignment: center;
+        Image {
+            width: 18px;
+            height: 18px;
+            source: root.icon;
+            colorize: root.foreground;
+            image-fit: contain;
+        }
+        Text {
+            text: root.text;
+            color: root.foreground;
+            font-size: 14px;
+            font-weight: kind == ButtonKind.primary ? 700 : 600;
+            vertical-alignment: center;
+        }
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// A one-line text field without a frame. Long text scrolls with the cursor.
+export component LineInput inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <length> font-size: 14px;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <bool> secret;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted();
+
+    forward-focus: input;
+    clip: true;
+    min-width: 80px;
+    height: 24px;
+    horizontal-stretch: 1;
+
+    public function set-text(value: string) {
+        input.text = value;
+        input.set-selection-offsets(10000, 10000);
+    }
+
+    if input.text == "" && input.preedit-text == "": Text {
+        width: 100%;
+        height: 100%;
+        text: root.placeholder;
+        color: #7b8490;
+        font-size: root.font-size;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    ContextMenuArea {
+        enabled: root.enabled;
+        Menu {
+            MenuItem { title: "Cut"; enabled: !root.read-only && !root.secret; activated => { input.cut(); } }
+            MenuItem { title: "Copy"; enabled: !root.secret; activated => { input.copy(); } }
+            MenuItem { title: "Paste"; enabled: !root.read-only; activated => { input.paste(); } }
+            MenuItem { title: "Select all"; activated => { input.select-all(); } }
+        }
+        input := TextInput {
+            property <length> offset;
+            x: min(0px, max(root.width - self.width - self.text-cursor-width, self.offset));
+            width: max(root.width - self.text-cursor-width, self.preferred-width);
+            height: 100%;
+            enabled: root.enabled;
+            read-only: root.read-only;
+            input-type: root.secret && !self.has-focus ? InputType.password : InputType.text;
+            single-line: true;
+            color: root.enabled ? Theme.text : #7b8490;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            selection-background-color: Theme.action;
+            selection-foreground-color: #ffffff;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            accessible-value: root.secret ? "" : self.text;
+            accessible-placeholder-text: root.placeholder;
+            edited => { root.edited(self.text); }
+            accepted => { root.accepted(); }
+            cursor-position-changed(position) => {
+                if (position.x + self.offset < 8px) {
+                    self.offset = 8px - position.x;
+                } else if (position.x + self.offset > root.width - 8px - self.text-cursor-width) {
+                    self.offset = root.width - position.x - 8px - self.text-cursor-width;
+                }
+            }
+        }
+    }
+}
+
+// A framed text field for forms.
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> read-only;
+    in property <bool> secret;
+
+    forward-focus: input;
+    height: 40px;
+    horizontal-stretch: 1;
+    border-radius: Theme.control-radius;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.field-border;
+    background: root.read-only ? #fafbfd : Theme.surface;
+    input := LineInput {
+        x: 12px;
+        width: root.width - 24px;
+        placeholder: root.placeholder;
+        label: root.label;
+        read-only: root.read-only;
+        secret: root.secret;
+    }
+}
+
+export component SelectBox inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> index;
+    in property <string> label;
+    in property <bool> enabled: true;
+
+    function move(step: int) {
+        root.index = clamp(root.index + step, 0, root.options.length - 1);
+    }
+
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.options[root.index];
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-action-default => { popup.show(); }
+    accessible-action-expand => { popup.show(); }
+    forward-focus: keys;
+    height: 40px;
+    border-radius: Theme.control-radius;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus ? Theme.accent : Theme.field-border;
+    background: root.enabled ? Theme.surface : #fafbfd;
+
+    Text {
+        x: 12px;
+        width: root.width - 48px;
+        height: 100%;
+        text: root.options[root.index];
+        color: root.enabled ? Theme.text : #7b8490;
+        font-size: 14px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Image {
+        x: root.width - 24px;
+        width: 12px;
+        height: 12px;
+        source: Icons.chevron;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            keys.focus();
+            popup.show();
+        }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                root.move(-1);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.move(1);
+                return accept;
+            }
+            if (event.text == " " || event.text == Key.Return) {
+                popup.show();
+                return accept;
+            }
+            reject
+        }
+    }
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.width;
+        height: min(root.options.length, 6) * 36px + 10px;
+        Rectangle {
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+            border-radius: Theme.control-radius;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #1c2b4430;
+            Flickable {
+                x: 5px;
+                y: 5px;
+                width: parent.width - 10px;
+                height: parent.height - 10px;
+                content-height: root.options.length * 36px;
+                for option[position] in root.options: Rectangle {
+                    y: position * 36px;
+                    height: 36px;
+                    border-radius: 6px;
+                    background: position == root.index || choice.has-hover ? #dceaff : transparent;
+                    accessible-role: list-item;
+                    accessible-label: option;
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: 100%;
+                        text: option;
+                        color: position == root.index || choice.has-hover ? #203c63 : Theme.text;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    choice := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.index = position;
+                            popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
