@@ -28,14 +28,15 @@ def audit() -> None:
         if not path.is_file():
             continue
         parts = Path(name).parts
-        unexpected_root = parts[0] not in {"src", "tests", "packaging"} and name not in ROOT_FILES
+        unexpected_root = parts[0] not in {"src", "tests", "packaging", "rust"} and name not in ROOT_FILES
         private_name = any(part.startswith(".env") or part.lower() in {
             "private", "data", "cache", "profiles", "downloads", "installer", "build", "__pycache__"
         } for part in parts)
         if unexpected_root or private_name or path.suffix.lower() in FORBIDDEN_SUFFIXES:
             failures += 1
             continue
-        if path.suffix in {".py", ".md", ".toml", ".ps1", ".iss", ".sh", ".lock"}:
+        if path.suffix in {".py", ".md", ".toml", ".ps1", ".iss", ".sh", ".lock",
+                           ".rs", ".slint", ".js", ".json"}:
             content = path.read_text(encoding="utf-8")
             if SECRET_MARKERS.search(content) or PRIVATE_PATHS.search(content):
                 failures += 1
