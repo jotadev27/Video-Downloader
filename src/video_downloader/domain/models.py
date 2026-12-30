@@ -37,6 +37,9 @@ class VideoInfo:
     uploader: str | None
     qualities: tuple[VideoQuality, ...]
     thumbnail_url: str | None = None
+    likely_preview: bool = False
+    # Other covers the page declares, tried in order when the first is refused.
+    alternative_covers: tuple[str, ...] = ()
 
     @property
     def maximum_height(self) -> int:
@@ -63,6 +66,8 @@ class DownloadProgress:
     bytes_per_second: float | None = None
     eta_seconds: int | None = None
     message: str = ""
+    # Share of the media already fetched, when the byte total is only estimated.
+    completed_fraction: float | None = None
 
     @property
     def percent(self) -> float | None:

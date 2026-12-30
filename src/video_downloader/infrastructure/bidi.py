@@ -7,6 +7,9 @@ from urllib.parse import urlsplit
 
 from video_downloader.domain.errors import AppError, ErrorCode
 
+MANIFEST_TYPES = {'application/vnd.apple.mpegurl', 'application/x-mpegurl', 'application/mpegurl',
+                  'audio/mpegurl', 'audio/x-mpegurl', 'application/dash+xml'}
+
 
 class BidiError(RuntimeError):
     def __init__(self, code: str) -> None:
@@ -21,6 +24,7 @@ class BidiSession:
         self.identifier = 0
         self.request_guard = request_guard
         self.media: list[str] = []
+        self.manifests: set[str] = set()
         self.request_cookies: dict[str, list[dict]] = {}
         self.request_headers: dict[str, dict[str, str]] = {}
 
@@ -44,6 +48,17 @@ class BidiSession:
             if response.get('type') != 'success':
                 raise BidiError('invalid response')
             return response.get('result') or {}
+
+    def pump(self, duration: float) -> None:
+        """Answer intercepted requests while waiting instead of stalling the page."""
+        deadline = time.monotonic() + duration
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                message = json.loads(self.websocket.recv(timeout=remaining))
+            except TimeoutError:
+                return
+            if message.get('type') == 'event':
+                self._event(message)
 
     def _event(self, event: dict) -> None:
         if event.get('method') == 'network.beforeRequestSent':
@@ -98,8 +113,9 @@ class BidiSession:
         path = urlsplit(url).path.lower()
         if not url.startswith(('http://', 'https://')):
             return
-        if mime in {'application/vnd.apple.mpegurl', 'application/x-mpegurl',
-                    'application/dash+xml', 'video/mp4', 'video/webm'} or path.endswith(
-                        ('.m3u8', '.mpd', '.mp4', '.webm')):
+        manifest = mime in MANIFEST_TYPES or path.endswith(('.m3u8', '.mpd'))
+        if manifest or mime in {'video/mp4', 'video/webm'} or path.endswith(('.mp4', '.webm')):
             if url not in self.media and len(self.media) < 128:
                 self.media.append(url)
+                if manifest:
+                    self.manifests.add(url)

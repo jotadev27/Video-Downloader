@@ -10,15 +10,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from queue import SimpleQueue
 from threading import Thread
 from urllib.parse import urlsplit
 
 from video_downloader.domain.errors import AppError, ErrorCode
 from video_downloader.domain.models import validate_public_url
 from video_downloader.infrastructure.bidi import BidiError, BidiSession
+from video_downloader.infrastructure.media_probe import PREVIEW_SECONDS, is_manifest
 from video_downloader.infrastructure.network_guard import PublicNetworkGuard
 from video_downloader.infrastructure.runtime import (
     find_tool,
@@ -44,17 +48,45 @@ class ResolvedMedia:
     estimated_bytes: int | None
     user_agent: str = FIREFOX_USER_AGENT
     cookies: tuple[dict, ...] = ()
-    thumbnail_url: str | None = None
+    covers: tuple[str, ...] = ()
     request_headers: tuple[tuple[str, str], ...] = ()
+    # Every media address the page used, with the headers each request carried.
+    candidates: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
+    # The source listed no resolutions, so its height cannot select a format.
+    single_quality: bool = False
+
+    def using(self, media_url: str) -> ResolvedMedia:
+        """Choose another address the same page requested."""
+        if media_url == self.media_url:
+            return self
+        # Dimensions and duration described the previously chosen element.
+        return replace(self, media_url=media_url, request_headers=dict(self.candidates).get(media_url, ()),
+                       duration_seconds=None, width=None, height=None, estimated_bytes=None)
 
     @property
     def headers(self) -> dict[str, str]:
-        headers = {"Referer": self.page_url, "User-Agent": self.user_agent}
+        headers = {"Referer": self.page_url}
+        if self.user_agent:
+            headers["User-Agent"] = self.user_agent
         names = {"referer": "Referer", "origin": "Origin", "user-agent": "User-Agent"}
         for name, value in self.request_headers:
             if name.lower() in names:
                 headers[names[name.lower()]] = value
         return headers
+
+
+class _Standby:
+    """A started browser that has not opened any page yet."""
+
+    def __init__(self) -> None:
+        self.address: SimpleQueue[str | None] = SimpleQueue()
+        self.page: Future[dict] = Future()
+
+    def next_address(self) -> str:
+        url = self.address.get()
+        if url is None:
+            raise RuntimeError("The browser was not needed")
+        return url
 
 
 class FirefoxMediaResolver:
@@ -67,21 +99,56 @@ class FirefoxMediaResolver:
     ) -> None:
         self._timeout_seconds = timeout_seconds
         self._network_guard = network_guard or PublicNetworkGuard()
+        self._standby: _Standby | None = None
+
+    def prepare(self) -> None:
+        """Start the browser while the page is checked without it. Opens no page."""
+        if self._standby is not None or not find_tool("firefox"):
+            return
+        standby = self._standby = _Standby()
+
+        def run() -> None:
+            try:
+                with self.browser_session() as (port, extension):
+                    page = self._inspect_page(port, standby.next_address, extension)
+                standby.page.set_result(page)
+            except BaseException as exc:
+                standby.page.set_exception(exc)
+
+        # Not a daemon: closing the app must still stop Firefox and erase its profile.
+        Thread(target=run, name="browser-standby").start()
+
+    def release(self) -> None:
+        """Close a prepared browser that turned out not to be needed."""
+        standby, self._standby = self._standby, None
+        if standby is not None:
+            standby.address.put(None)
+
+    def _open_page(self, url: str) -> dict:
+        standby, self._standby = self._standby, None
+        if standby is not None:
+            standby.address.put(url)
+            return standby.page.result()
+        with self.browser_session() as (port, extension):
+            return self._inspect_page(port, url, extension)
 
     def resolve(self, url: str, proxy_url: str | None = None) -> ResolvedMedia:
         if proxy_url:
             raise AppError(ErrorCode.VERIFICATION_REQUIRED,
                            "Browser verification is unavailable with a custom proxy.")
         self._network_guard.ensure_public(url)
-        with self.browser_session() as (port, extension):
-            page = self._inspect_page(port, url, extension)
+        page = self._open_page(url)
         final_url = validate_public_url(str(page.get("page") or url))
         self._network_guard.ensure_public(final_url)
-        candidates = [str(item) for item in page.get("media", [])
-                      if str(item).startswith(("http://", "https://"))]
+        manifests = set(page.get("manifests") or [])
         current = str(page.get("currentSrc") or "")
-        if current.startswith(("http://", "https://")):
-            candidates.insert(0, current)
+        # A blob: player streams from a playlist. Loose files seen beside it are
+        # usually previews, so playlists come first and the visible file next.
+        candidates = sorted(
+            dict.fromkeys(str(item) for item in [current, *page.get("media", [])]
+                          if str(item).startswith(("http://", "https://"))),
+            key=lambda item: 0 if item in manifests or is_manifest(item) else 1 if item == current else 2,
+        )
         if not candidates:
             raise AppError(
                 ErrorCode.VERIFICATION_REQUIRED,
@@ -90,7 +157,10 @@ class FirefoxMediaResolver:
             )
         media_url = validate_public_url(candidates[0])
         self._network_guard.ensure_public(media_url)
-        hosts = {urlsplit(final_url).hostname, urlsplit(media_url).hostname}
+        # Page metadata describes the main element, not a clip beside it.
+        describes_media = media_url == current or current.startswith("blob:")
+        hosts = {urlsplit(item).hostname for item in [final_url, *candidates]}
+        headers = page.get("request_headers") or {}
         cookies = tuple(cookie for cookie in page.get("cookies", [])
                         if any(host and (host == str(cookie.get("domain", "")).lstrip(".")
                                or host.endswith("." + str(cookie.get("domain", "")).lstrip(".")))
@@ -98,12 +168,14 @@ class FirefoxMediaResolver:
         return ResolvedMedia(
             page_url=final_url, media_url=media_url,
             title=str(page.get("title") or "Video").strip() or "Video",
-            duration_seconds=self._positive_int(page.get("duration")),
-            width=self._positive_int(page.get("videoWidth")),
-            height=self._positive_int(page.get("videoHeight")), estimated_bytes=None,
+            duration_seconds=self._positive_int(page.get("duration")) if describes_media else None,
+            width=self._positive_int(page.get("videoWidth")) if describes_media else None,
+            height=self._positive_int(page.get("videoHeight")) if describes_media else None,
+            estimated_bytes=None,
             user_agent=str(page.get("userAgent") or FIREFOX_USER_AGENT), cookies=cookies,
-            thumbnail_url=str(page.get("poster") or "") or None,
-            request_headers=tuple((page.get("request_headers") or {}).get(media_url, {}).items()),
+            covers=tuple(page.get("covers") or ()),
+            request_headers=tuple(headers.get(media_url, {}).items()),
+            candidates=tuple((item, tuple(headers.get(item, {}).items())) for item in candidates),
         )
 
     @contextmanager
@@ -186,7 +258,7 @@ class FirefoxMediaResolver:
                     raise AppError(ErrorCode.STORAGE,
                                    "The temporary browser profile could not be removed. [PROFILE_CLEANUP]") from exc
 
-    def _inspect_page(self, port: int, url: str, extension: Path) -> dict:
+    def _inspect_page(self, port: int, url: str | Callable[[], str], extension: Path) -> dict:
         from websockets.sync.client import connect
 
         endpoint = f"ws://127.0.0.1:{port}/session"
@@ -208,14 +280,20 @@ class FirefoxMediaResolver:
             })
             if request_guard:
                 session.command("network.addIntercept", {"phases": ["beforeRequestSent"]})
-            session.command("browsingContext.navigate", {"context": context, "url": url, "wait": "none"})
+            address = url() if callable(url) else url
+            session.command("browsingContext.navigate", {"context": context, "url": address, "wait": "none"})
             deadline = time.monotonic() + self._timeout_seconds
             page = {}
+            media = []
+            posters: list[str] = []
+            covers: list[str] = []
             detected_at = None
             while time.monotonic() < deadline:
                 try:
                     tree = session.command("browsingContext.getTree", {"root": context})
                     frames = list(tree.get("contexts") or [])
+                    pending = False
+                    count = 0
                     while frames:
                         frame = frames.pop(0)
                         frames.extend(frame.get("children") or [])
@@ -234,20 +312,30 @@ class FirefoxMediaResolver:
                         probe = json.loads(result.get("value") or "{}")
                         if frame["context"] == context:
                             page.update({key: probe[key] for key in ("title", "page", "userAgent") if key in probe})
-                        if probe.get("currentSrc") or probe.get("media"):
-                            page.update({key: probe.get(key) for key in
-                                         ("currentSrc", "duration", "videoWidth", "videoHeight", "poster")})
-                            page["media"] = probe.get("media") or []
-                    combined = list(dict.fromkeys((page.get("media") or []) + session.media))
-                    page["media"] = combined
-                    if combined or str(page.get("currentSrc", "")).startswith(("http://", "https://")):
+                        pending = pending or bool(probe.get("pending"))
+                        count += int(probe.get("count") or 0)
+                        # Advertisement frames hold small players. Keep the largest.
+                        if probe.get("currentSrc") and probe.get("area", 0) >= page.get("area", 0):
+                            page.update({key: probe.get(key) for key in (
+                                "currentSrc", "duration", "videoWidth", "videoHeight", "area")})
+                        posters.extend(probe.get("posters") or [])
+                        if frame["context"] == context:
+                            covers.extend(probe.get("covers") or [])
+                        media.extend(probe.get("media") or [])
+                    media = list(dict.fromkeys(media + session.media))
+                    page["media"] = media
+                    page["manifests"] = [item for item in media
+                                         if item in session.manifests or is_manifest(item)]
+                    if media or str(page.get("currentSrc", "")).startswith(("http://", "https://")):
                         detected_at = detected_at or time.monotonic()
-                        if self._positive_int(page.get("videoHeight")) or time.monotonic() - detected_at > 3:
+                        if time.monotonic() - detected_at >= self._settle_seconds(page, pending, count):
                             break
                 except BidiError as exc:
                     if exc.code not in {"no such frame", "no such handle", "unknown error"}:
                         raise
-                time.sleep(0.3)
+                session.pump(0.25)
+            # The player's own poster describes the video best, then the page metadata.
+            page["covers"] = list(dict.fromkeys(posters + covers))[:6]
             page["cookies"] = session.command("storage.getCookies", {
                 "partition": {"type": "context", "context": context},
             }).get("cookies") or []
@@ -262,35 +350,50 @@ class FirefoxMediaResolver:
                 pass  # The enclosing context always terminates the process and removes its profile.
             return page
 
+    @classmethod
+    def _settle_seconds(cls, page: dict, pending: bool, count: int) -> float:
+        """How long after the first media request the page may still reveal the main video."""
+        streaming = str(page.get("currentSrc") or "").startswith("blob:")
+        if page.get("manifests"):
+            # A long duration confirms that the main player loaded its playlist.
+            return 0.5 if (cls._positive_int(page.get("duration")) or 0) > PREVIEW_SECONDS else 3
+        if streaming or pending:
+            return 10  # The player exists, but its playlist has not been requested yet.
+        return 0.5 if count == 1 and cls._positive_int(page.get("videoHeight")) else 3
+
     @staticmethod
     def _page_probe_expression() -> str:
         return r"""
             (() => {
                 const videos = [...document.querySelectorAll('video')];
-                const visible = videos.filter(v => v.getClientRects().length &&
-                    getComputedStyle(v).visibility !== 'hidden');
-                const score = v => [Number(!!(v.currentSrc || v.src || v.querySelector('source[src]'))),
-                    Number(v.controls), v.videoWidth*v.videoHeight];
-                const video = (visible.length ? visible : videos).sort((a,b) => {
-                    const left = score(a), right = score(b);
-                    for (let i=0; i<left.length; i++) {
-                        if (left[i] !== right[i]) return right[i]-left[i];
-                    }
-                    return 0;
-                })[0];
-                if (video && !video.__videodownloaderStarted) {
-                    video.__videodownloaderStarted = true;
-                    video.muted = true;
-                    video.play().catch(() => {});
+                const shown = v => v.getClientRects().length && getComputedStyle(v).visibility !== 'hidden';
+                const area = v => { const r = v.getBoundingClientRect(); return shown(v) ? r.width*r.height : 0; };
+                const links = values => values.filter(Boolean).flatMap(value => {
+                    try { return [new URL(value, document.baseURI).href]; } catch { return []; }
+                }).filter(value => /^https?:/.test(value));
+                const hasSource = v => !!(v.currentSrc || v.src || v.querySelector('source[src]'));
+                // The main player is the largest one, even before it has a source.
+                const main = [...videos].sort((a,b) => area(b)-area(a) || Number(b.controls)-Number(a.controls)
+                    || Number(hasSource(b))-Number(hasSource(a)))[0];
+                if (main && !main.__videodownloaderStarted) {
+                    main.__videodownloaderStarted = true;
+                    main.muted = true;
+                    main.play().catch(() => {});
                 }
                 return JSON.stringify({
                     title: document.title, page: location.href, userAgent: navigator.userAgent,
-                    duration: video?.duration || 0, videoWidth: video?.videoWidth || 0,
-                    videoHeight: video?.videoHeight || 0, currentSrc: video?.currentSrc || '',
-                    poster: video?.poster || '',
-                    media: [...(video ? [...video.querySelectorAll('source')].map(s => s.src) : []),
-                        ...performance.getEntriesByType('resource').map(e => e.name)]
-                        .filter(u => /\.(m3u8|mpd|mp4|webm)(?:\?|$)/i.test(u))
+                    count: videos.length, pending: !!main && !hasSource(main), area: main ? area(main) : 0,
+                    duration: main?.duration || 0, videoWidth: main?.videoWidth || 0,
+                    videoHeight: main?.videoHeight || 0, currentSrc: main?.currentSrc || '',
+                    posters: links([main?.poster, main?.getAttribute('data-poster')]),
+                    covers: links([...document.querySelectorAll('meta[property="og:image"], '
+                        + 'meta[property="og:image:secure_url"], meta[name="og:image"], '
+                        + 'meta[name="twitter:image"], meta[property="twitter:image"], '
+                        + 'meta[itemprop="thumbnailUrl"], link[rel="image_src"]')].map(e => e.content || e.href)),
+                    media: [...videos.flatMap(v => [v.currentSrc, ...[...v.querySelectorAll('source')].map(s => s.src)])
+                            .filter(u => /^https?:/.test(u)),
+                        ...performance.getEntriesByType('resource').map(e => e.name)
+                            .filter(u => /\.(m3u8|mpd|mp4|webm)(?:\?|$)/i.test(u))]
                 });
             })()
         """
