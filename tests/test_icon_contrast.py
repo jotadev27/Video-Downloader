@@ -33,7 +33,7 @@ class IconContrastTests(unittest.TestCase):
 
     def test_every_action_has_visible_normal_hover_pressed_disabled_icon(self):
         for name in ("save", "cancel", "folder", "download", "inspect", "menu",
-                     "back", "open-folder", "settings"):
+                     "back", "open-folder", "settings", "paste", "shield", "alert", "play"):
             for role in ("light", "primary", "link"):
                 icon = action_icon(name, role)
                 for mode, color in zip((QIcon.Normal, QIcon.Active, QIcon.Selected,

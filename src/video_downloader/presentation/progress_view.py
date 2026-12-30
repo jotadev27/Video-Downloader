@@ -12,6 +12,9 @@ from video_downloader.domain.models import DownloadProgress, format_bytes, forma
 class ProgressView:
     details: str
     fraction: float | None
+    speed: str = "—"
+    remaining: str = "—"
+    downloaded: str = "—"
 
 
 class ProgressPresenter:
@@ -23,6 +26,7 @@ class ProgressPresenter:
         self._last_time: float | None = None
         self._last_eta_time: float | None = None
         self._last_bytes = 0
+        self._last_fraction = 0.0
 
     def update(self, progress: DownloadProgress, now: float | None = None) -> ProgressView:
         now = time.monotonic() if now is None else now
@@ -68,10 +72,18 @@ class ProgressPresenter:
 
         speed_text = f"{format_bytes(raw_speed)}/s" if raw_speed is not None and raw_speed > 0 else "—"
         if self._total is None:
-            eta_text = (f"≈{format_duration(math.ceil(self._smoothed_source_eta))} remaining · "
-                        if source_eta is not None and self._smoothed_source_eta is not None else "")
+            source_time = (f"≈{format_duration(math.ceil(self._smoothed_source_eta))}"
+                           if source_eta is not None and self._smoothed_source_eta is not None else "—")
+            eta_text = f"{source_time} remaining · " if source_time != "—" else ""
+            if progress.completed_fraction is not None:
+                # Finished fragments are exact even though their byte total is not.
+                # Parallel streams may report out of order, so never move backwards.
+                self._last_fraction = max(self._last_fraction, min(0.99, progress.completed_fraction))
+                return ProgressView(f"{eta_text}{format_bytes(downloaded)} downloaded · {speed_text}",
+                                    self._last_fraction, speed_text, source_time, format_bytes(downloaded))
             return ProgressView(
-                f"{eta_text}{format_bytes(downloaded)} downloaded · total unknown · {speed_text}", None
+                f"{eta_text}{format_bytes(downloaded)} downloaded · total unknown · {speed_text}", None,
+                speed_text, source_time, format_bytes(downloaded),
             )
         remaining = max(0, self._total - downloaded)
         eta = (format_duration(math.ceil(remaining / self._smoothed_speed))
@@ -80,4 +92,5 @@ class ProgressPresenter:
             f"{eta} remaining · {format_bytes(downloaded)} of {format_bytes(self._total)} "
             f"({speed_text})",
             min(0.99, downloaded / self._total),
+            speed_text, eta, f"{format_bytes(downloaded)} of {format_bytes(self._total)}",
         )

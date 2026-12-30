@@ -59,7 +59,35 @@ class WindowTests(unittest.TestCase):
             self.app.processEvents()
         QTest.qWait(800)
         self.assertEqual(self.inspect.calls, [])
-        self.assertEqual(self.window.download_button.text(), "Inspect link")
+        self.assertEqual(self.window.inspect_button.text(), "Inspect link")
+        self.assertFalse(self.window.download_button.isEnabled())
+
+    def test_paste_button_fills_the_link_without_inspecting_it(self):
+        QApplication.clipboard().setText("  https://example.com/video\n")
+        self.window.paste_button.click()
+        self.assertEqual(self.window.url_edit.text(), "https://example.com/video")
+        self.assertEqual(self.inspect.calls, [])
+
+    def test_error_appears_beside_the_link_and_clears_on_edit(self):
+        self.window.url_edit.setText("bad link")
+        self.window.inspect_button.click()
+        self.assertFalse(self.window.error_banner.isHidden())
+        self.assertEqual(self.window.error_banner.title.text(), "Invalid link")
+        self.window.url_edit.setText("https://example.com/video")
+        self.assertTrue(self.window.error_banner.isHidden())
+
+    def test_short_preview_is_announced_before_downloading(self):
+        self.window._inspection_succeeded(VideoInfo(
+            "Film", "https://example.com/watch", 5, None, (VideoQuality(0),), likely_preview=True))
+        self.assertFalse(self.window.preview_banner.isHidden())
+        self.assertIn("00:05", self.window.preview_banner.message.text())
+        self.assertEqual(self.window.result_preview.badge.text(), "00:05")
+
+    def test_segment_progress_shows_a_percentage_that_never_goes_back(self):
+        for fraction, expected in ((0.4, "40%"), (0.3, "40%"), (0.5, "50%")):
+            self.window._update_progress(DownloadProgress(
+                ProgressState.DOWNLOADING, 100, None, 50, 10, completed_fraction=fraction))
+            self.assertEqual(self.window.progress_percent.text(), expected)
 
     def test_default_dimensions_and_original_assets(self):
         self.assertEqual((self.window.width(), self.window.height()), (1080, 740))
@@ -71,20 +99,21 @@ class WindowTests(unittest.TestCase):
     def test_click_is_explicit_async_inspection_and_invalid_url_is_local(self):
         self.window.url_edit.setText("bad link")
         with patch.object(self.window, "_show_error") as show_error:
-            self.window.download_button.click()
+            self.window.inspect_button.click()
         self.assertEqual(self.inspect.calls, [])
         show_error.assert_called_once()
         self.window.url_edit.setText("https://example.com/video")
-        self.window.download_button.click()
-        self.assertFalse(self.window.download_button.isEnabled())
-        self.assertEqual(self.window.download_button.text(), "Inspecting…")
+        self.window.inspect_button.click()
+        self.assertFalse(self.window.inspect_button.isEnabled())
+        self.assertEqual(self.window.inspect_button.text(), "Inspecting…")
         deadline = time.monotonic() + 3
         while self.window._video is None and time.monotonic() < deadline:
             self.app.processEvents()
             time.sleep(0.01)
         self.app.processEvents()
         self.assertEqual(self.inspect.calls, ["https://example.com/video"])
-        self.assertEqual(self.window.download_button.text(), "Download")
+        self.assertTrue(self.window.download_button.isEnabled())
+        self.assertFalse(self.window.result_card.isHidden())
         self.assertTrue(self.window.quality_combo.isEnabled())
 
     def test_thumbnail_is_cropped_without_stretch_and_play_is_centered(self):
@@ -108,6 +137,18 @@ class WindowTests(unittest.TestCase):
                 self.app.processEvents()
                 time.sleep(0.01)
         self.assertIsNotNone(self.window._thumbnail)
+        self.assertFalse(self.window.preview_image.pixmap().isNull())
+
+    def test_cover_from_the_finished_file_is_used_when_the_page_had_none(self):
+        image = QImage(640, 360, QImage.Format_RGB32)
+        image.fill("green")
+        with patch("video_downloader.presentation.main_window.frame_from_file", return_value=image) as frame:
+            self.window._download_succeeded(DownloadResult(Path("/tmp/video.mp4"), 720, 720))
+            deadline = time.monotonic() + 3
+            while self.window._thumbnail is None and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+        frame.assert_called_once()
         self.assertFalse(self.window.preview_image.pixmap().isNull())
 
     def test_completion_waits_for_success_signal(self):

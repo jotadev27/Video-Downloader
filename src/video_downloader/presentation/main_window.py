@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from PySide6.QtCore import Qt, QThreadPool, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtCore import QEvent, Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QImage
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -28,14 +30,16 @@ from video_downloader.domain.models import (
     DownloadResult,
     ProgressState,
     VideoInfo,
+    format_bytes,
     format_duration,
     validate_public_url,
 )
-from video_downloader.infrastructure.thumbnail import load_thumbnail
-from video_downloader.presentation.icons import set_action_icon
+from video_downloader.infrastructure.thumbnail import frame_from_file, load_thumbnail
+from video_downloader.presentation.icons import icon_pixmap, set_action_icon
 from video_downloader.presentation.progress_view import ProgressPresenter
 from video_downloader.presentation.settings_dialog import SettingsDialog
 from video_downloader.presentation.text_safety import sanitize_display_text
+from video_downloader.presentation.widgets import Banner, ElidedLabel, Preview, Stat
 from video_downloader.presentation.workers import DownloadWorker, TaskWorker
 
 ERROR_TITLES = {
@@ -51,6 +55,14 @@ ERROR_TITLES = {
     ErrorCode.SITE_BLOCKED: "Known malicious site blocked",
     ErrorCode.PROTECTION_UNAVAILABLE: "Site protection unavailable",
 }
+COLUMN_WIDTH = 760
+IDLE_HINT = "Works with direct video files, streams and most pages that have a video player."
+# Real elapsed waits, so the user knows a slow page has not frozen the app.
+INSPECTION_STAGES = (
+    (0, "Checking the link…"),
+    (3000, "Opening the page to find the main video…"),
+    (12000, "Still looking. Some pages start their player slowly…"),
+)
 
 
 class MainWindow(QMainWindow):
@@ -61,12 +73,15 @@ class MainWindow(QMainWindow):
         settings: SettingsStore,
         icon_path: Path,
         protection_status: Callable[[], str] | None = None,
+        preload: Callable[[], object] | None = None,
     ) -> None:
         super().__init__()
         self._inspect_video = inspect_video
         self._download_video = download_video
         self._settings = settings
         self._protection_status = protection_status
+        self._preload = preload
+        self._stage_timers: list[QTimer] = []
         self._thread_pool = QThreadPool.globalInstance()
         self._video: VideoInfo | None = None
         self._inspected_url: str | None = None
@@ -83,9 +98,14 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("VideoDownloader")
         self.setWindowIcon(QIcon(str(icon_path)))
-        self.setMinimumSize(780, 600)
+        self.setMinimumSize(780, 640)
         self.resize(1080, 740)
         self._build_ui()
+
+    def warm_up(self) -> None:
+        """Load the engine and the local threat list while the user finds a link."""
+        if self._preload is not None:
+            self._thread_pool.start(TaskWorker(self._preload))
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -93,230 +113,267 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        header = QFrame()
-        header.setObjectName("topBar")
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(18, 8, 18, 8)
-        header_layout.setSpacing(0)
-        self.back_button = QPushButton("Cancel")
-        self.back_button.setObjectName("headerButton")
-        self.back_button.setFixedWidth(110)
-        set_action_icon(self.back_button, "cancel")
-        self.back_button.setVisible(False)
-        self.back_button.clicked.connect(self._header_action)
-        left = QWidget()
-        left_layout = QHBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.addWidget(self.back_button)
-        left.setFixedWidth(110)
-        header_layout.addWidget(left)
-        header_layout.addStretch(1)
-        title = QLabel("VideoDownloader")
-        title.setObjectName("appTitle")
-        title.setAlignment(Qt.AlignCenter)
-        brand_icon = QLabel()
-        brand_icon.setPixmap(QIcon(str(Path(__file__).resolve().parents[1] / "assets/brand-mark.svg")).pixmap(24, 24))
-        header_layout.addWidget(brand_icon)
-        header_layout.addSpacing(8)
-        header_layout.addWidget(title)
-        header_layout.addStretch(1)
-        right = QWidget()
-        right.setFixedWidth(110)
-        right_layout = QHBoxLayout(right)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setAlignment(Qt.AlignRight)
-        self.settings_button = QPushButton()
-        self.settings_button.setObjectName("menuButton")
-        set_action_icon(self.settings_button, "menu")
-        self.settings_button.setToolTip("Settings")
-        self.settings_button.setAccessibleName("Settings")
-        self.settings_button.clicked.connect(self._open_settings)
-        right_layout.addWidget(self.settings_button)
-        header_layout.addWidget(right)
-        layout.addWidget(header)
-
         self.pages = QStackedWidget()
-        self.pages.addWidget(self._build_form_page())
-        self.pages.addWidget(self._build_progress_page())
+        self.pages.addWidget(self._scrolling_column(self._build_form_page()))
+        self.pages.addWidget(self._scrolling_column(self._build_progress_page()))
         layout.addWidget(self.pages, 1)
-        retry_hint = QLabel("If inspection fails, click Inspect link again.")
-        retry_hint.setObjectName("hint")
-        retry_hint.setAlignment(Qt.AlignCenter)
-        retry_hint.setContentsMargins(16, 8, 16, 16)
-        layout.addWidget(retry_hint)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(24, 8, 24, 12)
+        footer.setSpacing(6)
+        self.security_mark = QLabel()
+        self.security_mark.setPixmap(icon_pixmap("shield", "light", 16, self.devicePixelRatioF()))
+        self.security_label = QLabel()
+        self.security_label.setObjectName("footer")
+        self.security_label.setTextFormat(Qt.PlainText)
+        footer.addStretch(1)
+        for item in (self.security_mark, self.security_label):
+            item.setVisible(self._protection_status is not None)
+            footer.addWidget(item)
+        footer.addStretch(1)
+        layout.addLayout(footer)
+        self._update_protection()
         self.setCentralWidget(root)
+        self.url_edit.setFocus()
+
+    @staticmethod
+    def _scrolling_column(content: QWidget) -> QScrollArea:
+        """Center one readable column; short windows scroll instead of clipping."""
+        content.setObjectName("plain")
+        content.setMaximumWidth(COLUMN_WIDTH)
+        host = QWidget()
+        row = QHBoxLayout(host)
+        row.setContentsMargins(24, 16, 24, 12)
+        row.addStretch(1)
+        row.addWidget(content, 1000)
+        row.addStretch(1)
+        area = QScrollArea()
+        area.setFrameShape(QFrame.NoFrame)
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        area.setFocusPolicy(Qt.NoFocus)
+        area.setWidget(host)
+        return area
 
     def _build_form_page(self) -> QWidget:
         page = QWidget()
         body = QVBoxLayout(page)
-        body.setContentsMargins(40, 36, 40, 32)
+        body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
+        body.addStretch(2)
         heading = QLabel("Download a video")
         heading.setObjectName("pageHeading")
-        body.addWidget(heading)
-        subtitle = QLabel("Paste the link, choose the resolution and save your video.")
-        subtitle.setObjectName("hint")
-        body.addSpacing(8)
-        body.addWidget(subtitle)
-        body.addSpacing(28)
+        # Windows already shows the app name in the title bar, so none is repeated.
+        heading_row = QHBoxLayout()
+        heading_row.addWidget(heading, 1)
+        self.settings_button = QPushButton("Settings")
+        self.settings_button.setObjectName("quietButton")
+        set_action_icon(self.settings_button, "settings")
+        self.settings_button.clicked.connect(self._open_settings)
+        heading_row.addWidget(self.settings_button, 0, Qt.AlignVCenter)
+        body.addLayout(heading_row)
+        body.addSpacing(4)
+        lead = QLabel("Paste a link to see its length and available resolutions.")
+        lead.setObjectName("lead")
+        lead.setWordWrap(True)
+        body.addWidget(lead)
+        body.addSpacing(24)
 
-        card = QFrame()
-        card.setObjectName("formCard")
-        card.setMinimumWidth(560)
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(24, 24, 24, 24)
-        card_layout.setSpacing(20)
-        url_label = QLabel("Video link")
-        url_label.setObjectName("fieldLabel")
+        self.link_bar = QFrame()
+        self.link_bar.setObjectName("linkBar")
+        bar = QHBoxLayout(self.link_bar)
+        bar.setContentsMargins(16, 8, 8, 8)
+        bar.setSpacing(8)
         self.url_edit = QLineEdit()
         self.url_edit.setObjectName("urlEdit")
-        self.url_edit.setPlaceholderText("Paste a video link")
+        self.url_edit.setPlaceholderText("https://")
+        self.url_edit.setAccessibleName("Video link")
         self.url_edit.setClearButtonEnabled(True)
         self.url_edit.textChanged.connect(self._source_changed)
         self.url_edit.returnPressed.connect(self._primary_action)
-        card_layout.addWidget(url_label)
-        card_layout.addWidget(self.url_edit)
-        card_layout.addSpacing(4)
-        card_layout.addWidget(self._separator())
+        self.url_edit.installEventFilter(self)
+        bar.addWidget(self.url_edit, 1)
+        self.paste_button = QPushButton("Paste")
+        self.paste_button.setObjectName("textButton")
+        set_action_icon(self.paste_button, "paste", "link")
+        self.paste_button.clicked.connect(self._paste_link)
+        bar.addWidget(self.paste_button)
+        self.inspect_button = QPushButton("Inspect link")
+        self.inspect_button.setObjectName("primaryButton")
+        set_action_icon(self.inspect_button, "inspect", "primary")
+        self.inspect_button.clicked.connect(self._inspect)
+        bar.addWidget(self.inspect_button)
+        body.addWidget(self.link_bar)
 
-        quality_row = QHBoxLayout()
-        quality_row.setContentsMargins(3, 0, 0, 0)
-        quality_row.setSpacing(10)
-        quality_row.addWidget(QLabel("Resolution"))
-        quality_row.addStretch(1)
+        self.inspect_progress = QProgressBar()
+        self.inspect_progress.setObjectName("inspectProgress")
+        self.inspect_progress.setRange(0, 0)
+        self.inspect_progress.setTextVisible(False)
+        # Reserve its height so the page does not jump when inspection starts.
+        policy = self.inspect_progress.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.inspect_progress.setSizePolicy(policy)
+        self.inspect_progress.hide()
+        body.addSpacing(10)
+        body.addWidget(self.inspect_progress)
+        body.addSpacing(6)
+        self.info_label = QLabel(IDLE_HINT)
+        self.info_label.setObjectName("hint")
+        self.info_label.setTextFormat(Qt.PlainText)
+        self.info_label.setWordWrap(True)
+        body.addWidget(self.info_label)
+
+        self.error_banner = Banner("errorBanner", "alert", "error")
+        self.preview_banner = Banner("noticeBanner", "alert", "link")
+        for banner in (self.error_banner, self.preview_banner):
+            body.addSpacing(8)
+            body.addWidget(banner)
+        self.result_card = self._build_result_card()
+        self.result_card.hide()
+        body.addSpacing(8)
+        body.addWidget(self.result_card)
+        body.addStretch(3)
+        return page
+
+    def _build_result_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(16)
+        summary = QHBoxLayout()
+        summary.setSpacing(20)
+        self.result_preview = Preview(256, 144, 44)
+        summary.addWidget(self.result_preview, 0, Qt.AlignTop)
+        details = QVBoxLayout()
+        details.setSpacing(4)
+        self.result_title = ElidedLabel()
+        self.result_title.setObjectName("videoTitle")
+        details.addWidget(self.result_title)
+        self.result_meta = ElidedLabel()
+        self.result_meta.setObjectName("hint")
+        details.addWidget(self.result_meta)
+        details.addStretch(1)
+        quality_label = QLabel("Resolution")
+        quality_label.setObjectName("fieldLabel")
+        details.addWidget(quality_label)
         self.quality_combo = QComboBox()
-        self.quality_combo.setObjectName("qualityCombo")
-        self.quality_combo.setMinimumWidth(205)
+        self.quality_combo.setAccessibleName("Resolution")
         self.quality_combo.setEnabled(False)
         self.quality_combo.addItem("Choose a video first", 0)
-        quality_row.addWidget(self.quality_combo)
-        card_layout.addLayout(quality_row)
-        card_layout.addWidget(self._separator())
+        details.addWidget(self.quality_combo)
+        summary.addLayout(details, 1)
+        layout.addLayout(summary)
+        layout.addWidget(self._separator())
 
-        folder_row = QHBoxLayout()
-        folder_row.setContentsMargins(3, 0, 0, 0)
-        folder_row.addWidget(QLabel("Save to"))
-        folder_row.addStretch(1)
-        self.folder_label = QLabel()
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addWidget(QLabel("Save to"))
+        self.folder_label = ElidedLabel(Qt.ElideMiddle)
         self.folder_label.setObjectName("folderLabel")
-        self.folder_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        folder_row.addWidget(self.folder_label)
+        actions.addWidget(self.folder_label, 1)
         folder_button = QPushButton("Change")
         folder_button.setObjectName("textButton")
         set_action_icon(folder_button, "folder", "link")
         folder_button.clicked.connect(self._open_settings)
-        folder_row.addWidget(folder_button)
-        card_layout.addLayout(folder_row)
-        self._update_folder_label()
-
-        body.addWidget(card)
-        body.addSpacing(18)
-
-        self.info_label = QLabel("Paste a link, then click Inspect link")
-        self.info_label.setObjectName("hint")
-        self.info_label.setAlignment(Qt.AlignLeft)
-        self.info_label.setTextFormat(Qt.PlainText)
-        self.info_label.setWordWrap(True)
-        body.addWidget(self.info_label)
-        self.security_label = QLabel()
-        self.security_label.setObjectName("hint")
-        self.security_label.setWordWrap(True)
-        self.security_label.setTextFormat(Qt.PlainText)
-        self.security_label.setVisible(self._protection_status is not None)
-        if self._protection_status:
-            self.security_label.setText(self._protection_status())
-        body.addSpacing(8)
-        body.addWidget(self.security_label)
-        body.addSpacing(16)
-        button_row = QHBoxLayout()
-        button_row.addStretch(1)
-        self.download_button = QPushButton("Inspect link")
+        actions.addWidget(folder_button)
+        self.download_button = QPushButton("Download")
         self.download_button.setObjectName("primaryButton")
-        set_action_icon(self.download_button, "inspect", "primary")
-        self.download_button.setMinimumWidth(180)
-        self.download_button.clicked.connect(self._primary_action)
-        button_row.addWidget(self.download_button)
-        body.addLayout(button_row)
-        body.addStretch(1)
-        return page
+        set_action_icon(self.download_button, "download", "primary")
+        self.download_button.setMinimumWidth(160)
+        self.download_button.setEnabled(False)
+        self.download_button.clicked.connect(self._download)
+        actions.addWidget(self.download_button)
+        layout.addLayout(actions)
+        self._update_folder_label()
+        return card
 
     def _build_progress_page(self) -> QWidget:
         page = QWidget()
         body = QVBoxLayout(page)
-        body.setContentsMargins(40, 28, 40, 28)
-        body.setSpacing(0)
+        body.setContentsMargins(0, 0, 0, 0)
         body.addStretch(1)
-        self.progress_title = QLabel("Preparing video")
-        self.progress_title.setObjectName("progressTitle")
-        self.progress_title.setTextFormat(Qt.PlainText)
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(32, 24, 32, 20)
+        layout.setSpacing(0)
+        self.preview = Preview(400, 225, 64)
+        self.preview_image = self.preview.image
+        self.play_mark = self.preview.mark
+        layout.addWidget(self.preview, 0, Qt.AlignHCenter)
+        layout.addSpacing(16)
+        self.progress_title = ElidedLabel()
+        self.progress_title.setObjectName("videoTitle")
         self.progress_title.setAlignment(Qt.AlignCenter)
-        self.progress_title.setWordWrap(True)
-        body.addWidget(self.progress_title)
-        body.addSpacing(16)
+        layout.addWidget(self.progress_title)
+        layout.addSpacing(12)
 
-        preview_row = QHBoxLayout()
-        preview_row.addStretch(1)
-        self.preview = QFrame()
-        self.preview.setObjectName("preview")
-        self.preview.setFixedSize(400, 225)
-        self.preview_image = QLabel(self.preview)
-        self.preview_image.setGeometry(0, 0, 400, 225)
-        self.preview_image.setAlignment(Qt.AlignCenter)
-        self.preview_image.setObjectName("previewImage")
-        self.play_mark = QLabel("▶", self.preview)
-        self.play_mark.setObjectName("playMark")
-        self.play_mark.setAlignment(Qt.AlignCenter)
-        self.play_mark.setGeometry(168, 80, 64, 64)
-        self.play_mark.setAttribute(Qt.WA_TransparentForMouseEvents)
-        preview_row.addWidget(self.preview)
-        preview_row.addStretch(1)
-        body.addLayout(preview_row)
-        body.addSpacing(20)
-
+        heading = QHBoxLayout()
+        self.progress_heading = QLabel("Downloading")
+        self.progress_heading.setObjectName("progressHeading")
+        self.progress_percent = QLabel()
+        self.progress_percent.setObjectName("progressPercent")
+        heading.addWidget(self.progress_heading, 0, Qt.AlignBottom)
+        heading.addStretch(1)
+        heading.addWidget(self.progress_percent, 0, Qt.AlignBottom)
+        layout.addLayout(heading)
+        layout.addSpacing(8)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
-        body.addWidget(self.progress_bar)
-        body.addSpacing(8)
+        layout.addWidget(self.progress_bar)
+        layout.addSpacing(14)
+
+        # Both rows share one slot: live figures while downloading, text otherwise.
+        self.progress_stats = QWidget()
+        self.progress_stats.setObjectName("plain")
+        stats = QHBoxLayout(self.progress_stats)
+        stats.setContentsMargins(0, 0, 0, 0)
+        self.speed_stat = Stat("Speed")
+        self.size_stat = Stat("Downloaded")
+        self.time_stat = Stat("Time left")
+        for stat in (self.speed_stat, self.size_stat, self.time_stat):
+            stats.addWidget(stat, 1)
+        layout.addWidget(self.progress_stats)
         self.progress_details = QLabel("Preparing…")
-        self.progress_details.setObjectName("progressDetails")
+        self.progress_details.setObjectName("hint")
         self.progress_details.setTextFormat(Qt.PlainText)
         self.progress_details.setAlignment(Qt.AlignCenter)
-        body.addWidget(self.progress_details)
-        body.addSpacing(10)
-        self.progress_heading = QLabel("Downloading")
-        self.progress_heading.setObjectName("progressHeading")
-        self.progress_heading.setAlignment(Qt.AlignCenter)
-        body.addWidget(self.progress_heading)
-        body.addSpacing(7)
+        self.progress_details.setWordWrap(True)
+        layout.addWidget(self.progress_details)
         self.status_label = QLabel("")
         self.status_label.setObjectName("hint")
         self.status_label.setTextFormat(Qt.PlainText)
         self.status_label.setAlignment(Qt.AlignCenter)
         self.status_label.setWordWrap(True)
-        body.addWidget(self.status_label)
-        body.addSpacing(12)
+        layout.addWidget(self.status_label)
+        layout.addSpacing(12)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addStretch(1)
+        self.back_button = QPushButton("Cancel")
+        set_action_icon(self.back_button, "cancel")
+        self.back_button.clicked.connect(self._header_action)
         self.open_folder_button = QPushButton("Open folder")
         self.open_folder_button.setObjectName("primaryButton")
         set_action_icon(self.open_folder_button, "open-folder", "primary")
-        self.open_folder_button.setVisible(False)
         self.open_folder_button.clicked.connect(self._open_result_folder)
-        open_row = QHBoxLayout()
-        open_row.addStretch(1)
-        open_row.addWidget(self.open_folder_button)
         self.retry_button = QPushButton("Retry download")
-        set_action_icon(self.retry_button, "download")
-        self.retry_button.setVisible(False)
+        self.retry_button.setObjectName("primaryButton")
+        set_action_icon(self.retry_button, "download", "primary")
         self.retry_button.clicked.connect(self._retry_download)
-        open_row.addWidget(self.retry_button)
         self.new_link_button = QPushButton("Download another video")
-        set_action_icon(self.new_link_button, "inspect")
-        self.new_link_button.setVisible(False)
+        set_action_icon(self.new_link_button, "back")
         self.new_link_button.clicked.connect(self._reset_to_form)
-        open_row.addWidget(self.new_link_button)
-        open_row.addStretch(1)
-        body.addLayout(open_row)
+        for button in (self.back_button, self.new_link_button, self.retry_button, self.open_folder_button):
+            button.setVisible(button is self.back_button)
+            actions.addWidget(button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
+        body.addWidget(card)
         body.addStretch(1)
         return page
 
@@ -327,7 +384,34 @@ class MainWindow(QMainWindow):
         line.setFixedHeight(1)
         return line
 
-    def _source_changed(self, value: str) -> None:
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.url_edit and event.type() in {QEvent.FocusIn, QEvent.FocusOut}:
+            # The frame around the field and its buttons shows the keyboard focus.
+            self.link_bar.setProperty("active", event.type() == QEvent.FocusIn)
+            self.link_bar.style().unpolish(self.link_bar)
+            self.link_bar.style().polish(self.link_bar)
+        return super().eventFilter(watched, event)
+
+    def _update_protection(self) -> None:
+        if self._protection_status:
+            self.security_label.setText(self._protection_status())
+
+    def _paste_link(self) -> None:
+        """Pasting never contacts the site. Inspection stays an explicit action."""
+        text = QGuiApplication.clipboard().text().strip()
+        if text:
+            self.url_edit.setText(text[:4096])
+        self.url_edit.setFocus()
+
+    def _emphasize_inspection(self, primary: bool) -> None:
+        """Only one action leads: inspecting first, then downloading."""
+        self.inspect_button.setObjectName("primaryButton" if primary else "")
+        set_action_icon(self.inspect_button, "inspect", "primary" if primary else "light")
+        self.inspect_button.style().unpolish(self.inspect_button)
+        self.inspect_button.style().polish(self.inspect_button)
+
+    def _clear_video(self) -> None:
+        self._emphasize_inspection(True)
         self._thumbnail_generation += 1
         self._thumbnail = None
         self._show_thumbnail(None)
@@ -336,10 +420,15 @@ class MainWindow(QMainWindow):
         self.quality_combo.clear()
         self.quality_combo.addItem("Choose a video first", 0)
         self.quality_combo.setEnabled(False)
-        self.download_button.setText("Inspect link")
-        set_action_icon(self.download_button, "inspect", "primary")
-        self.info_label.setText("Paste a link, then click Inspect link")
+        self.result_card.hide()
+        self.preview_banner.hide()
+        self.error_banner.hide()
+        self.info_label.setText(IDLE_HINT)
+        self.info_label.show()
+
+    def _source_changed(self, value: str) -> None:
         # Editing is local only. Inspection starts exclusively from the action.
+        self._clear_video()
 
     def _primary_action(self) -> None:
         if self._busy:
@@ -357,10 +446,9 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             self._show_error(AppError(ErrorCode.INVALID_LINK, str(exc)))
             return
+        self.error_banner.hide()
         self._set_busy(True)
-        self.download_button.setText("Inspecting…")
-        set_action_icon(self.download_button, "inspect", "primary")
-        self.info_label.setText("Checking site reputation and available resolutions…")
+        self._set_inspecting(True)
         worker = TaskWorker(
             self._inspect_video.execute, self.url_edit.text(), self._settings.proxy_url
         )
@@ -370,11 +458,38 @@ class MainWindow(QMainWindow):
         self._inspect_worker = worker
         self._thread_pool.start(worker)
 
+    def _set_inspecting(self, active: bool) -> None:
+        for timer in self._stage_timers:
+            timer.stop()
+            timer.deleteLater()
+        self._stage_timers.clear()
+        self.inspect_progress.setVisible(active)
+        self.inspect_button.setText("Inspecting…" if active else "Inspect link")
+        self.info_label.setText(INSPECTION_STAGES[0][1] if active else IDLE_HINT)
+        self.info_label.setVisible(active or (self._video is None and self.error_banner.isHidden()))
+        for delay, text in INSPECTION_STAGES[1:] if active else ():
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda message=text: self.info_label.setText(message))
+            timer.start(delay)
+            self._stage_timers.append(timer)
+
     def _inspection_succeeded(self, video: VideoInfo) -> None:
         self._video = video
-        title = sanitize_display_text(video.title, fallback="Untitled video")
-        duration = format_duration(video.duration_seconds)
-        self.info_label.setText(f"{title}  ·  {duration}")
+        self.result_title.set_full_text(sanitize_display_text(video.title, fallback="Untitled video"))
+        known = video.duration_seconds is not None and video.duration_seconds > 0
+        duration = format_duration(video.duration_seconds) if known else ""
+        source = urlsplit(self._inspected_url or video.webpage_url).hostname or ""
+        self.result_meta.set_full_text(sanitize_display_text(" · ".join(filter(None, (
+            duration or "Length not reported", source.removeprefix("www."), video.uploader)))))
+        self.result_preview.show_duration(duration)
+        if video.likely_preview:
+            self.preview_banner.show_message(
+                "This looks like a short preview",
+                f"The page only offered a {duration} clip. Inspect the link again, or copy the link "
+                "of the page that plays the full video.")
+        self.result_card.show()
+        self._emphasize_inspection(False)
         self.quality_combo.clear()
         max_quality = video.qualities[0]
         if max_quality.height > 0:
@@ -387,18 +502,21 @@ class MainWindow(QMainWindow):
             min_quality = video.qualities[-1]
             self.quality_combo.addItem(f"Smallest · {min_quality.label}", min_quality.height)
         self.quality_combo.setEnabled(True)
-        if video.thumbnail_url:
-            generation = self._thumbnail_generation
-            worker = TaskWorker(load_thumbnail, video.thumbnail_url, self._settings.proxy_url,
-                                video.webpage_url)
-            worker.signals.succeeded.connect(
-                lambda image, token=generation: self._thumbnail_loaded(image, token)
-            )
-            worker.signals.finished.connect(
-                lambda current=worker: self._thumbnail_workers.remove(current)
-            )
-            self._thumbnail_workers.append(worker)
-            self._thread_pool.start(worker)
+        covers = tuple(filter(None, (video.thumbnail_url, *video.alternative_covers)))
+        if covers:
+            self._load_cover(load_thumbnail, covers, self._settings.proxy_url, video.webpage_url)
+
+    def _load_cover(self, task: Callable, *arguments: object) -> None:
+        generation = self._thumbnail_generation
+        worker = TaskWorker(task, *arguments)
+        worker.signals.succeeded.connect(
+            lambda image, token=generation: self._thumbnail_loaded(image, token)
+        )
+        worker.signals.finished.connect(
+            lambda current=worker: self._thumbnail_workers.remove(current)
+        )
+        self._thumbnail_workers.append(worker)
+        self._thread_pool.start(worker)
 
     def _thumbnail_loaded(self, image: QImage | None, token: int) -> None:
         if token != self._thumbnail_generation or image is None:
@@ -407,29 +525,16 @@ class MainWindow(QMainWindow):
         self._show_thumbnail(image)
 
     def _show_thumbnail(self, image: QImage | None) -> None:
-        if image is None or image.isNull():
-            self.preview_image.clear()
-            return
-        pixmap = QPixmap.fromImage(image)
-        target = self.preview.size()
-        if pixmap.width() >= target.width() and pixmap.height() >= target.height():
-            scaled = pixmap.scaled(target, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            x = (scaled.width() - target.width()) // 2
-            y = (scaled.height() - target.height()) // 2
-            pixmap = scaled.copy(x, y, target.width(), target.height())
-        elif pixmap.width() > target.width() or pixmap.height() > target.height():
-            pixmap = pixmap.scaled(target, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self.preview_image.setPixmap(pixmap)
+        self.preview.show_image(image)
+        self.result_preview.show_image(image)
 
     def _inspection_finished(self) -> None:
         self._inspect_worker = None
+        self._set_inspecting(False)
         self._set_busy(False)
-        if self._protection_status:
-            self.security_label.setText(self._protection_status())
-        self.download_button.setText("Download" if self._video else "Inspect link")
-        set_action_icon(self.download_button, "download" if self._video else "inspect", "primary")
-        if self._video is None:
-            self.info_label.setText("Paste a link, then click Inspect link")
+        self._update_protection()
+        if self._video is not None:
+            self.download_button.setFocus()
 
     def _download(self) -> None:
         if self._busy or self._video is None:
@@ -446,27 +551,20 @@ class MainWindow(QMainWindow):
     def _start_download(self, source_url: str, title: str, height: int) -> None:
         self._retry_request = (source_url, title, height)
         self._reset_after_download = False
+        # The cover belongs to the download now; clearing the form must not drop it.
+        thumbnail = self._thumbnail
         self.url_edit.blockSignals(True)
         self.url_edit.clear()
         self.url_edit.blockSignals(False)
-        self._video = None
-        self._inspected_url = None
-        self.quality_combo.clear()
-        self.quality_combo.addItem("Choose a video first", 0)
-        self.quality_combo.setEnabled(False)
+        self._clear_video()
+        self._thumbnail = thumbnail
+        self._show_thumbnail(thumbnail)
         self._last_result = None
         self._progress_view = ProgressPresenter()
-        self._show_thumbnail(self._thumbnail)
-        self.progress_title.setText(title)
-        self.progress_heading.setText("Downloading")
-        self.open_folder_button.setVisible(False)
-        self.retry_button.setVisible(False)
-        self.new_link_button.setVisible(False)
-        self.back_button.setText("Cancel")
-        set_action_icon(self.back_button, "cancel")
+        self.progress_title.set_full_text(title)
+        self._show_progress_actions(self.back_button)
         self.back_button.setEnabled(True)
-        self.back_button.setVisible(True)
-        self.settings_button.setVisible(False)
+        self._set_complete(False)
         self.pages.setCurrentIndex(1)
         self._set_busy(True)
         self._update_progress(DownloadProgress(ProgressState.PREPARING, message="Preparing download"))
@@ -484,8 +582,23 @@ class MainWindow(QMainWindow):
         worker.signals.finished.connect(self._download_finished)
         self._thread_pool.start(worker)
 
+    def _show_progress_actions(self, *visible: QPushButton) -> None:
+        for button in (self.back_button, self.new_link_button, self.retry_button, self.open_folder_button):
+            button.setVisible(button in visible)
+
+    def _set_complete(self, complete: bool) -> None:
+        self.progress_bar.setProperty("complete", complete)
+        self.progress_bar.style().unpolish(self.progress_bar)
+        self.progress_bar.style().polish(self.progress_bar)
+
+    def _show_figures(self, visible: bool) -> None:
+        self.progress_stats.setVisible(visible)
+        self.progress_details.setVisible(not visible)
+
     def _update_progress(self, progress: DownloadProgress) -> None:
         if progress.state in {ProgressState.PREPARING, ProgressState.PROCESSING}:
+            self._show_figures(False)
+            self.progress_percent.clear()
             self.progress_bar.setRange(0, 0)
             self.progress_details.setText(progress.message or (
                 "Preparing…" if progress.state == ProgressState.PREPARING
@@ -500,11 +613,17 @@ class MainWindow(QMainWindow):
             return  # The success signal confirms validation and publication.
         view = self._progress_view.update(progress)
         self.progress_details.setText(view.details)
+        self.speed_stat.value.setText(view.speed)
+        self.size_stat.value.setText(view.downloaded)
+        self.time_stat.value.setText(view.remaining)
+        self._show_figures(True)
         self.progress_heading.setText("Downloading")
         self.status_label.clear()
         if view.fraction is None:
             self.progress_bar.setRange(0, 0)
+            self.progress_percent.clear()
         else:
+            self.progress_percent.setText(f"{int(view.fraction * 100)}%")
             self.progress_bar.setRange(0, 1000)
             self.progress_bar.setValue(round(view.fraction * 1000))
 
@@ -514,14 +633,16 @@ class MainWindow(QMainWindow):
         self._last_result = result
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(1000)
+        self._set_complete(True)
+        self._show_figures(False)
         self.progress_heading.setText("Completed")
+        self.progress_percent.setText("100%")
         self.progress_details.setText("Saved · video format verified")
-        self.status_label.setText("")
-        self.back_button.setText("New link")
-        set_action_icon(self.back_button, "back")
-        self.back_button.setEnabled(True)
-        self.open_folder_button.setVisible(True)
-        self.new_link_button.setVisible(True)
+        self.status_label.setText(self._describe_file(result.file_path))
+        self._show_progress_actions(self.new_link_button, self.open_folder_button)
+        self.open_folder_button.setFocus()
+        if self._thumbnail is None:
+            self._load_cover(frame_from_file, result.file_path)
         if not result.quality_matches:
             QMessageBox.warning(
                 self,
@@ -529,6 +650,14 @@ class MainWindow(QMainWindow):
                 f"The source delivered {result.actual_height}p instead of "
                 f"{result.requested_height}p. The saved file was not relabeled.",
             )
+
+    @staticmethod
+    def _describe_file(path: Path) -> str:
+        name = sanitize_display_text(path.name)
+        try:
+            return f"{name} · {format_bytes(path.stat().st_size)}"
+        except OSError:
+            return name
 
     def _download_failed(self, error: Exception) -> None:
         app_error = self._normalize_error(error)
@@ -538,23 +667,20 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self.progress_heading.setText("Failed")
+        self._show_figures(False)
+        self.progress_percent.clear()
         self.progress_details.setText("Download stopped")
         self.status_label.setText(sanitize_display_text(app_error.user_message, fallback="Download failed"))
-        self.back_button.setText("New link")
-        set_action_icon(self.back_button, "back")
-        self.back_button.setEnabled(False)
-        self.retry_button.setVisible(self._retry_request is not None)
+        self._show_progress_actions(self.new_link_button,
+                                    *([self.retry_button] if self._retry_request else []))
         self.retry_button.setEnabled(False)
-        self.new_link_button.setVisible(True)
         self.new_link_button.setEnabled(False)
 
     def _download_finished(self) -> None:
         self._download_worker = None
         self._set_busy(False)
-        if self._protection_status:
-            self.security_label.setText(self._protection_status())
-        if self.progress_heading.text() == "Failed":
-            self.back_button.setEnabled(True)
+        self._update_protection()
+        self.back_button.setEnabled(True)
         self.retry_button.setEnabled(True)
         self.new_link_button.setEnabled(True)
         if self._reset_after_download:
@@ -587,22 +713,10 @@ class MainWindow(QMainWindow):
         if self._download_worker is not None:
             return
         self._retry_request = None
-        self._video = None
-        self._inspected_url = None
-        self.quality_combo.clear()
-        self.quality_combo.addItem("Choose a video first", 0)
-        self.quality_combo.setEnabled(False)
         self._last_result = None
-        self.progress_title.clear()
-        self._thumbnail_generation += 1
-        self._thumbnail = None
-        self._show_thumbnail(None)
+        self._clear_video()
+        self.progress_title.set_full_text("")
         self.pages.setCurrentIndex(0)
-        self.back_button.setVisible(False)
-        self.settings_button.setVisible(True)
-        self.download_button.setText("Inspect link")
-        set_action_icon(self.download_button, "inspect", "primary")
-        self.info_label.setText("Paste a link, then click Inspect link")
         self._update_folder_label()
         self.url_edit.setFocus()
 
@@ -624,26 +738,21 @@ class MainWindow(QMainWindow):
 
     def _show_error(self, error: AppError) -> None:
         title = ERROR_TITLES.get(error.code, "Download failed")
-        dialog = QMessageBox(self)
-        dialog.setIcon(QMessageBox.Critical)
-        dialog.setWindowTitle(title)
-        dialog.setText(title)
-        dialog.setInformativeText(error.user_message)
-        dialog.setDetailedText(f"Error code: {error.code.value}")
-        dialog.setStandardButtons(QMessageBox.Ok)
-        dialog.exec()
+        self.info_label.hide()
+        self.error_banner.show_message(title, sanitize_display_text(error.user_message, fallback=title))
+        self.url_edit.setFocus()
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         self.url_edit.setEnabled(not busy)
-        self.download_button.setEnabled(not busy)
+        self.paste_button.setEnabled(not busy)
+        self.inspect_button.setEnabled(not busy)
+        self.download_button.setEnabled(not busy and self._video is not None)
         self.settings_button.setEnabled(not busy)
         self.quality_combo.setEnabled(not busy and self._video is not None)
 
     def _update_folder_label(self) -> None:
-        name = self._settings.download_directory.name or str(self._settings.download_directory)
-        self.folder_label.setText(sanitize_display_text(name, fallback="Downloads"))
-        self.folder_label.setToolTip(str(self._settings.download_directory))
+        self.folder_label.set_full_text(sanitize_display_text(str(self._settings.download_directory)))
 
     def _open_settings(self) -> None:
         previous_proxy = self._settings.proxy_url

@@ -29,11 +29,14 @@ class SettingsDialog(QDialog):
 
         title = QLabel("Download settings")
         title.setObjectName("videoTitle")
+        self.error_label = QLabel()
+        self.error_label.setObjectName("errorText")
+        self.error_label.setWordWrap(True)
+        self.error_label.hide()
 
         self.directory_edit = QLineEdit(str(settings.download_directory))
         self.directory_edit.setReadOnly(True)
         browse = QPushButton("Browse")
-        browse.setObjectName("secondary")
         set_action_icon(browse, "folder")
         browse.clicked.connect(self._choose_directory)
         directory_row = QHBoxLayout()
@@ -57,7 +60,7 @@ class SettingsDialog(QDialog):
             "The proxy is kept in memory for this session only. Leave it blank to use "
             "the normal system connection."
         )
-        note.setObjectName("muted")
+        note.setObjectName("hint")
         note.setWordWrap(True)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel | QDialogButtonBox.Save)
@@ -71,6 +74,7 @@ class SettingsDialog(QDialog):
         layout.setSpacing(20)
         layout.addWidget(title)
         layout.addLayout(form)
+        layout.addWidget(self.error_label)
         layout.addWidget(note)
         layout.addWidget(buttons)
 
@@ -86,8 +90,8 @@ class SettingsDialog(QDialog):
             proxy = validate_proxy_url(self.proxy_edit.text())
         except ValueError as exc:
             self.proxy_edit.setFocus()
-            self.proxy_edit.setToolTip(str(exc))
-            self.proxy_edit.setStyleSheet("border-color: #EF4444;")
+            self.error_label.setText(str(exc))
+            self.error_label.show()
             return
         self._settings.download_directory = Path(self.directory_edit.text())
         self._settings.proxy_url = proxy
