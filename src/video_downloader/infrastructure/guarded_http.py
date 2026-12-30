@@ -54,9 +54,11 @@ def configure_guarded_transport(client, ensure_public: Callable[[str], None]) ->
     from yt_dlp.networking._curlcffi import CurlCFFIRH
     from yt_dlp.networking.exceptions import RequestError
 
+    from video_downloader.infrastructure.connection_pool import PooledSession
+
     class GuardedCurlCFFIRH(CurlCFFIRH):
         def _create_instance(self, cookiejar=None):
-            session = super()._create_instance(cookiejar)
+            session = PooledSession(cookies=cookiejar)
             protect_session(session, ensure_public)
             return session
 
