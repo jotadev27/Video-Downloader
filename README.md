@@ -96,6 +96,6 @@ More details are in [rust/README.md](rust/README.md). The earlier Python version
 
 ## License
 
-MIT. Bundled programs keep their own licenses: see [THIRD_PARTY.md](THIRD_PARTY.md).
+MIT, by [jotadev27](https://github.com/jotadev27). Bundled programs keep their own licenses: see [THIRD_PARTY.md](THIRD_PARTY.md).
 
 <a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-light.svg" width="140" alt="Made with Slint"></a>
